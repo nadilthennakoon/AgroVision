@@ -8,4 +8,8 @@ releases
 frontend/node_modules
 frontend/dist
 frontend/test-results
+integrations/choreo/target
+integrations/choreo/Config.toml
 .env
+.env.*
+!.env.example

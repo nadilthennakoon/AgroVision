@@ -23,3 +23,5 @@ frontend/dist/
 frontend/test-results/
 frontend/playwright-report/
 .ipynb_checkpoints/
+integrations/choreo/target/
+integrations/choreo/Config.toml
