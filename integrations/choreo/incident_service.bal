@@ -5,14 +5,18 @@ configurable string backendBaseUrl = ?;
 configurable string callbackKey = ?;
 configurable string publicSignInUrl = ?;
 configurable string sandboxRecipient = ?;
-configurable string smtpHost = ?;
-configurable string smtpUsername = ?;
-configurable string smtpPassword = ?;
+configurable string smtpHost = "";
+configurable string smtpUsername = "";
+configurable string smtpPassword = "";
 configurable int smtpPort = 465;
 configurable boolean smtpImplicitTls = true;
+configurable int mailtrapSandboxId = 0;
+configurable string mailtrapApiToken = "";
 
 listener http:Listener integrationListener = http:getDefaultListener();
 final http:Client backend = check new (backendBaseUrl, {timeout: 8});
+final http:Client mailtrapSandbox = check new ("https://sandbox.api.mailtrap.io", {timeout: 5});
+const string ASSIGNMENT_SUBJECT = "AgroVision demo assignment";
 
 type AssignmentEvent record {|
     string operation_id;
@@ -28,6 +32,34 @@ type EmailEvent record {|
 
 function callbackHeaders() returns map<string> {
     return {"Authorization": "Bearer " + callbackKey};
+}
+
+function sendMailtrapSandbox(string body) returns error? {
+    json notice = {
+        "from": {"email": "agrovision@example.com", "name": "AgroVision"},
+        "to": [{"email": sandboxRecipient}],
+        "subject": ASSIGNMENT_SUBJECT,
+        "text": body
+    };
+    http:Response receipt = check mailtrapSandbox->post(string `/api/send/${mailtrapSandboxId}`,
+        notice, headers = {
+            "Authorization": "Bearer " + mailtrapApiToken,
+            "User-Agent": "AgroVision-Choreo/0.1"
+        });
+    if receipt.statusCode < 200 || receipt.statusCode >= 300 {
+        return error("Mailtrap Sandbox rejected the email", statusCode = receipt.statusCode);
+    }
+    json result = check receipt.getJsonPayload();
+    if !(result is map<json>) || result["success"] != true {
+        return error("Mailtrap Sandbox did not confirm the email");
+    }
+}
+
+function sendSandboxSmtp(string body) returns error? {
+    email:Security security = smtpImplicitTls ? email:SSL : email:START_TLS_ALWAYS;
+    email:SmtpClient smtp = check new (smtpHost, smtpUsername, smtpPassword,
+        port = smtpPort, security = security);
+    check smtp->sendMessage({to: [sandboxRecipient], subject: ASSIGNMENT_SUBJECT, body});
 }
 
 service /agrovision on integrationListener {
@@ -49,20 +81,24 @@ service /agrovision on integrationListener {
     }
 
     resource function post assignmentEmail(@http:Payload EmailEvent event) returns json|http:Conflict|error {
+        boolean useMailtrapApi = mailtrapSandboxId != 0 || mailtrapApiToken != "";
+        if useMailtrapApi && (mailtrapSandboxId < 1 || mailtrapApiToken == "") {
+            return error("Set both mailtrapSandboxId and mailtrapApiToken");
+        }
+        if !useMailtrapApi && (smtpHost == "" || smtpUsername == "" || smtpPassword == "") {
+            return error("Configure sandbox SMTP or the Mailtrap Sandbox API");
+        }
         http:Response permit = check backend->post("/api/v1/internal/workflow/email-authorization", event,
             headers = callbackHeaders());
         if permit.statusCode != 200 {
             return http:CONFLICT;
         }
-        email:Security security = smtpImplicitTls ? email:SSL : email:START_TLS_ALWAYS;
-        email:SmtpClient smtp = check new (smtpHost, smtpUsername, smtpPassword,
-            port = smtpPort, security = security);
-        email:Message notice = {
-            to: [sandboxRecipient],
-            subject: "AgroVision demo assignment",
-            body: string `Synthetic case ${event.incident_id} has been assigned. Sign in at ${publicSignInUrl}`
-        };
-        check smtp->sendMessage(notice);
+        string body = string `Synthetic case ${event.incident_id} has been assigned. Sign in at ${publicSignInUrl}`;
+        if useMailtrapApi {
+            check sendMailtrapSandbox(body);
+        } else {
+            check sendSandboxSmtp(body);
+        }
         return {status: "sent"};
     }
 }

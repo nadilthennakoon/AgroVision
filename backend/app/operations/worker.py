@@ -150,6 +150,8 @@ class Worker:
         return {**draft.model_dump(), "prompt_version": AGENT_VERSION, "mode": self.settings.mode}
 
     def run_email(self, lease):
+        if self.settings.mode != "live" or not self.settings.sandbox_email_enabled:
+            raise JobError("sandbox_unavailable", terminal=True)
         result = self.call_choreo(
             "/assignmentEmail",
             {

@@ -65,21 +65,13 @@ jobs:
           import os
           import secrets
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
-              for key in ("POSTGRES_PASSWORD", "AGROVISION_E2E_FARMER_PASSWORD", "AGROVISION_E2E_OFFICER_PASSWORD"):
-                  print(f"{key}={secrets.token_urlsafe(24)}", file=output)
+              print(f"POSTGRES_PASSWORD={secrets.token_urlsafe(24)}", file=output)
           PY
       - name: Run the Compose workflow
         env:
           AGROVISION_RELEASE_PATH: ./releases/ci
-          AGROVISION_E2E_FARMER_EMAIL: farmer@agrovision.example
-          AGROVISION_E2E_OFFICER_EMAIL: officer@agrovision.example
         run: |
           docker compose up -d --build --wait --wait-timeout 120
-          AGROVISION_SEED_FARMER_PASSWORD="$AGROVISION_E2E_FARMER_PASSWORD" \
-            AGROVISION_SEED_OFFICER_PASSWORD="$AGROVISION_E2E_OFFICER_PASSWORD" \
-            docker compose exec -T -e AGROVISION_SEED_FARMER_PASSWORD -e AGROVISION_SEED_OFFICER_PASSWORD \
-              worker python -m app.operations.operator seed \
-              --farmer "$AGROVISION_E2E_FARMER_EMAIL" --officer "$AGROVISION_E2E_OFFICER_EMAIL"
           npm --prefix frontend run test:e2e -- --workers=1
       - name: Record Compose state on failure
         if: failure()

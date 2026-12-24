@@ -1,33 +1,10 @@
 import argparse
-from getpass import getpass
-from os import getenv
 from uuid import UUID
 
 from sqlalchemy import select
 
-from .api import EMAIL, PASSWORDS
 from .db import Job, OfficerRoster, User, now, sessions_for
 from .settings import Settings
-
-
-def seed_account(db, email, name, role):
-    email = email.strip().lower()
-    if not EMAIL.fullmatch(email):
-        raise SystemExit(f"Supply a valid {role} email")
-    user = db.scalar(select(User).where(User.email == email))
-    if user:
-        if user.role != role or not user.active:
-            raise SystemExit(f"The existing {role} account has a different role or is inactive")
-        return user
-    password = getenv(f"AGROVISION_SEED_{role.upper()}_PASSWORD") or getpass(
-        f"New {role} password: "
-    )
-    if not 12 <= len(password) <= 128:
-        raise SystemExit("Passwords must contain 12–128 characters")
-    user = User(email=email, name=name, role=role, password=PASSWORDS.hash(password))
-    db.add(user)
-    db.flush()
-    return user
 
 
 def roster_entry(db, officer_id, crop, priority):
@@ -43,13 +20,12 @@ def roster_entry(db, officer_id, crop, priority):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Manage the AgroVision demo roster and work queue")
+    parser = argparse.ArgumentParser(description="Manage the AgroVision roster and work queue")
     sub = parser.add_subparsers(dest="command", required=True)
-    seed = sub.add_parser("seed", help="Create demo accounts and routing entries")
-    seed.add_argument("--farmer", required=True)
-    seed.add_argument("--officer", required=True)
-    seed.add_argument("--fallback")
-    seed.add_argument("--crop", default="tomato")
+    roster = sub.add_parser("roster", help="Route a crop to a synced Clerk officer")
+    roster.add_argument("--officer", required=True, help="Clerk user ID")
+    roster.add_argument("--crop", default="*", help="Crop name or * for fallback routing")
+    roster.add_argument("--priority", type=int, default=100)
     status = sub.add_parser("status", help="Inspect the operation IDs and states for one incident")
     status.add_argument("incident_id", type=UUID)
     retry = sub.add_parser("retry-assignment", help="Retry an existing failed assignment operation")
@@ -64,20 +40,15 @@ def main():
     if not config.database_url:
         raise SystemExit("Set AGROVISION_DATABASE_URL")
     with sessions_for(config.database_url).begin() as db:
-        if args.command == "seed":
-            seed_account(db, args.farmer, "Demo Farmer", "farmer")
-            officer = seed_account(db, args.officer, "Demo Officer", "officer")
+        if args.command == "roster":
+            officer = db.scalar(select(User).where(User.clerk_user_id == args.officer))
+            if not officer or not officer.active or officer.role != "officer":
+                raise SystemExit("Use the Clerk ID of a synced, active officer")
             crop = args.crop.strip().casefold()
-            if not 1 <= len(crop) <= 80 or crop == "*":
-                raise SystemExit("Supply a crop name for primary routing")
-            roster_entry(db, officer.id, crop, 10)
-            fallback = (
-                seed_account(db, args.fallback, "Backup Officer", "officer")
-                if args.fallback
-                else officer
-            )
-            roster_entry(db, fallback.id, "*", 100)
-            print("Demo accounts and routing entries are ready")
+            if not 1 <= len(crop) <= 80:
+                raise SystemExit("Supply a crop name or *")
+            roster_entry(db, officer.id, crop, args.priority)
+            print("Officer routing is ready")
         elif args.command == "status":
             for job in db.scalars(
                 select(Job).where(Job.incident_id == str(args.incident_id)).order_by(Job.kind)

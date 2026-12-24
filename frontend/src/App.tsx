@@ -7,7 +7,7 @@ import { IncidentToolbar, Operations, useIncidentAccount } from './Operations'
 export function App() {
   const { pathname } = useLocation()
   const account = useIncidentAccount()
-  const user = account.session.data
+  const user = account.session.isSuccess ? account.session.data : undefined
   const isHome = pathname === '/'
   const siteRef = useRef<HTMLDivElement>(null)
   const headerRef = useRef<HTMLElement>(null)
@@ -30,7 +30,7 @@ export function App() {
         </Link>
         <nav aria-label="Main navigation" className="site-nav">
           {isHome && <a className="site-nav-link how-link" href="#how-it-works">How it works</a>}
-          {user ? <IncidentToolbar account={account} /> : pathname !== '/incidents/sign-in' &&
+          {user ? <IncidentToolbar account={account} /> : !/^\/incidents\/sign-(in|up)(\/|$)/.test(pathname) &&
             <Link className="button button-outline" to="/incidents/sign-in">Sign in <ArrowRight size={16} aria-hidden="true" /></Link>}
         </nav>
       </div>

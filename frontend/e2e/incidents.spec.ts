@@ -7,14 +7,15 @@ const officerEmail = process.env.AGROVISION_E2E_OFFICER_EMAIL
 const officerPassword = process.env.AGROVISION_E2E_OFFICER_PASSWORD
 
 async function signIn(page: Page, email: string, password: string) {
-  await page.getByLabel('Email').fill(email)
+  await page.getByLabel(/email address/i).fill(email)
+  await page.getByRole('button', { name: 'Continue', exact: true }).click()
   await page.getByLabel('Password').fill(password)
-  await page.getByRole('button', { name: 'Sign in' }).click()
+  await page.getByRole('button', { name: 'Continue', exact: true }).click()
 }
 
 test('a farmer follows one report from the landing page to officer advice', async ({ page, browser }, testInfo) => {
-  test.skip(!(farmerEmail && farmerPassword && officerEmail && officerPassword), 'Seed account credentials for the report workflow')
-  test.setTimeout(65_000)
+  test.skip(!(farmerEmail && farmerPassword && officerEmail && officerPassword), 'Configure Clerk accounts for the report workflow')
+  test.setTimeout(100_000)
   const officer = await browser.newPage({ baseURL: String(testInfo.project.use.baseURL) })
   try {
     await page.setViewportSize({ width: 390, height: 844 })
@@ -38,10 +39,9 @@ test('a farmer follows one report from the landing page to officer advice', asyn
     await signIn(officer, officerEmail!, officerPassword!)
     await expect(officer.getByRole('heading', { name: 'Reports to review' })).toBeVisible()
     await officer.locator('a[href="' + casePath + '"]').click({ timeout: 20_000 })
-    await expect(officer.getByText('Local simulation', { exact: false })).toBeVisible({ timeout: 20_000 })
-    await expect(officer.getByText('Provisional photo analysis')).toBeVisible()
+    await expect(officer.getByText('Provisional photo analysis')).toBeVisible({ timeout: 20_000 })
     await officer.getByRole('button', { name: 'Start review' }).click()
-    await officer.getByRole('button', { name: 'Use suggested question' }).click()
+    await officer.getByRole('textbox', { name: 'Question for the farmer' }).fill('When did you first notice the symptoms?')
     await officer.getByRole('button', { name: 'Send question' }).click()
     await expect(page.getByText('When did you first notice the symptoms?', { exact: true })).toBeVisible({ timeout: 12_000 })
     await page.getByRole('textbox', { name: 'Your reply' }).fill('Yesterday after rain.')

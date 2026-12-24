@@ -123,18 +123,19 @@ def assign(db, operation_id, incident_id, officer_id):
         operation_id=operation_id,
     )
     if incident.sandbox_demo:
+        dedupe_key = f"sandbox_assignment:{incident.farmer_id}"
         try:
             with db.begin_nested():
                 db.add(
                     Job(
                         incident_id=incident.id,
                         kind="sandbox_email",
-                        dedupe_key="sandbox_assignment",
+                        dedupe_key=dedupe_key,
                     )
                 )
                 db.flush()
         except IntegrityError:
-            if not db.scalar(select(Job.id).where(Job.dedupe_key == "sandbox_assignment")):
+            if not db.scalar(select(Job.id).where(Job.dedupe_key == dedupe_key)):
                 raise
     return assigned
 

@@ -1,12 +1,14 @@
+import { SignIn, SignUp } from '@clerk/react'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, ArrowRight, Bell, Check, ClipboardList, ImagePlus, Plus } from 'lucide-react'
 import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
-import { request, RequestError, type Prediction } from './api'
+import { useApi, useApiFetch, RequestError, type Prediction } from './api'
+import { useAgroVisionAuth } from './clerk'
 import { dateTime, Empty, ErrorNote, Heading, Loading, percent } from './ui'
 import './operations.css'
 
-type Session = { id: string; name: string; role: 'farmer' | 'officer'; csrf: string; sandbox_demo: boolean }
+type Session = { id: string; name: string; role: 'farmer' | 'officer'; sandbox_demo: boolean }
 type Incident = { id: string; crop: string; state: string; version: number; created_at: string; priority?: string | null }
 type Draft = { summary: string; proposed_question: string | null; review_priority: string; mode: string }
 type CaseDetail = Incident & {
@@ -30,8 +32,8 @@ const events: Record<string, string> = {
   assignment_delayed: 'Officer assignment delayed', summary_ready: 'Review notes ready', summary_unavailable: 'Review notes unavailable',
 }
 const display = (event: string) => events[event] ?? event.replaceAll('_', ' ')
-const sendJSON = (body: unknown, csrf?: string): RequestInit => ({
-  method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json', ...(csrf ? { 'X-CSRF-Token': csrf } : {}) },
+const sendJSON = (body: unknown): RequestInit => ({
+  method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' },
 })
 
 function Panel({ title, children }: { title: string; children: ReactNode }) {
@@ -52,47 +54,27 @@ function destination(user: Session, from: string) {
   return user.role === 'officer' && from === '/incidents/new' ? '/incidents' : from
 }
 
-function Auth({ from }: { from: string }) {
-  const queryClient = useQueryClient()
-  const go = useNavigate()
-  const [register, setRegister] = useState(false)
-  const mutation = useMutation({
-    mutationFn: (form: FormData) => request<Session>(register ? '/register' : '/session', sendJSON(Object.fromEntries(form))),
-    onSuccess: user => {
-      queryClient.setQueryData(['operations-session'], user)
-      go(destination(user, from), { replace: true })
-    },
-  })
+function Auth({ from, register }: { from: string; register?: boolean }) {
+  const { configured } = useAgroVisionAuth()
+  const query = from === '/incidents' ? '' : '?from=' + encodeURIComponent(from)
   return <div className="narrow-page auth-page">
     <Heading title={register ? 'Create a farmer account' : 'Sign in to AgroVision'}>
-      {register ? 'Use the invite code from your extension officer.' : from === '/incidents/new'
+      {register ? 'Create an account to report crop issues and follow your cases.' : from === '/incidents/new'
         ? 'Sign in to send a photo and details to an extension officer.' : 'Open your reports, read updates, and reply to your officer.'}
     </Heading>
-    <section className="card report-panel">
-      <form className="report-form" onSubmit={event => { event.preventDefault(); mutation.mutate(new FormData(event.currentTarget)) }}>
-        {register && <label>Your name<input name="name" autoComplete="name" required maxLength={80} /></label>}
-        <label>Email<input name="email" type="email" autoComplete="username" required maxLength={254} /></label>
-        <label>Password<input name="password" type="password" required minLength={register ? 12 : undefined}
-          maxLength={128} autoComplete={register ? 'new-password' : 'current-password'} /></label>
-        {register && <label>Invite code<input name="invite_code" required maxLength={128} /></label>}
-        <Problem error={mutation.error} />
-        <button className="button button-primary" disabled={mutation.isPending}>{register ? 'Create account' : 'Sign in'}</button>
-      </form>
-      <div className="auth-toggle">
-        {register ? 'Already have an account?' : 'Have an invitation?'}
-        <button className="text-link" type="button" disabled={mutation.isPending} onClick={() => { mutation.reset(); setRegister(!register) }}>
-          {register ? 'Sign in instead' : 'Create a farmer account'}
-        </button>
-      </div>
-    </section>
+    {configured ? (register
+      ? <SignUp routing="hash" signInUrl={'/incidents/sign-in' + query} forceRedirectUrl={from} />
+      : <SignIn routing="hash" signUpUrl={'/incidents/sign-up' + query} forceRedirectUrl={from} />)
+      : <ErrorNote message="Sign-in is unavailable until Clerk is configured." />}
   </div>
 }
 
 function Queue({ user }: { user: Session }) {
+  const request = useApi()
   const [filter, setFilter] = useState('all')
   const [offset, setOffset] = useState(0)
   const farmer = user.role === 'farmer'
-  const cases = useQuery({ queryKey: ['cases', user.id, offset],
+  const cases = useQuery({ queryKey: ['cases', user.id, user.role, offset],
     queryFn: () => request<{ items: Incident[]; has_more: boolean }>('/incidents?offset=' + offset), refetchInterval: 5000 })
   const rows = (cases.data?.items ?? []).filter(row => filter === 'all' || filter === row.state)
   if (!farmer) rows.sort((a, b) => Number(b.priority === 'needs_attention') - Number(a.priority === 'needs_attention'))
@@ -143,6 +125,7 @@ function Back({ label = 'Back to reports' }: { label?: string }) {
 }
 
 function NewIncident({ user }: { user: Session }) {
+  const request = useApi()
   const [consent, setConsent] = useState(false)
   const [photo, setPhoto] = useState<File>()
   const [preview, setPreview] = useState('')
@@ -162,7 +145,7 @@ function NewIncident({ user }: { user: Session }) {
 
   const mutation = useMutation({
     mutationFn: ({ body, submissionKey }: { body: FormData; submissionKey: string }) => request<Incident>('/incidents', { body, method: 'POST',
-      headers: { 'X-CSRF-Token': user.csrf, 'Idempotency-Key': submissionKey } }),
+      headers: { 'Idempotency-Key': submissionKey } }),
     onSuccess: record => { void queryClient.invalidateQueries({ queryKey: ['cases'] }); go('/incidents/' + record.id) },
   })
 
@@ -248,16 +231,35 @@ function OfficerActions({ data, send, busy }: { data: CaseDetail; send: (command
   </div>
 }
 
+function CasePhoto({ user, path }: { user: Session; path: string }) {
+  const fetchApi = useApiFetch()
+  const { data, error } = useQuery({
+    queryKey: ['case-photo', user.id, user.role, path],
+    queryFn: async ({ signal }) => (await fetchApi(path, { signal })).blob(),
+    gcTime: 0,
+  })
+  const [src, setSrc] = useState('')
+  useEffect(() => {
+    if (!data) return
+    const url = URL.createObjectURL(data)
+    setSrc(url)
+    return () => URL.revokeObjectURL(url)
+  }, [data])
+  if (error) return <Problem error={error} />
+  return src ? <img className="report-photo" src={src} alt="Crop photo supplied for this case" /> : null
+}
+
 function Case({ user }: { user: Session }) {
+  const request = useApi()
   const { id } = useParams()
   const queryClient = useQueryClient()
   const farmer = user.role === 'farmer'
-  const { data, error, isPending } = useQuery({ queryKey: ['case', user.id, id],
+  const { data, error, isPending } = useQuery({ queryKey: ['case', user.id, user.role, id],
     queryFn: () => request<CaseDetail>('/incidents/' + id), refetchInterval: 4000 })
   const mutation = useMutation({
-    mutationFn: (command: Command) => request('/incidents/' + id + '/actions', sendJSON({ ...command, version: data?.version }, user.csrf)),
+    mutationFn: (command: Command) => request('/incidents/' + id + '/actions', sendJSON({ ...command, version: data?.version })),
     onSettled: async () => {
-      await Promise.all([queryClient.invalidateQueries({ queryKey: ['case', user.id, id] }),
+      await Promise.all([queryClient.invalidateQueries({ queryKey: ['case', user.id, user.role, id] }),
         queryClient.invalidateQueries({ queryKey: ['cases'] }), queryClient.invalidateQueries({ queryKey: ['notices'] })])
     },
   })
@@ -291,8 +293,8 @@ function Case({ user }: { user: Session }) {
         <Panel title="What was reported">
           <p>{data.symptoms}</p>
           {data.location && <p className="field-help">Shared location · {data.location}</p>}
-          {data.attachments.map(attachment => <img className="report-photo" key={attachment}
-            src={'/api/v1/incidents/' + data.id + '/attachments/' + attachment} alt="Crop photo supplied for this case" />)}
+          {data.attachments.map(attachment => <CasePhoto key={attachment}
+            user={user} path={'/incidents/' + data.id + '/attachments/' + attachment} />)}
         </Panel>
       </div>
       <div className="report-stack">
@@ -321,10 +323,11 @@ function Case({ user }: { user: Session }) {
 }
 
 function Notices({ user }: { user: Session }) {
+  const request = useApi()
   const cache = useQueryClient()
   const query = useQuery({ queryKey: ['notices', user.id], queryFn: () => request<{ items: Notice[] }>('/notifications'), refetchInterval: 5000 })
   const mark = useMutation({
-    mutationFn: (id: string) => request('/notifications/' + id + '/read', { method: 'POST', headers: { 'X-CSRF-Token': user.csrf } }),
+    mutationFn: (id: string) => request('/notifications/' + id + '/read', { method: 'POST' }),
     onSuccess: () => cache.invalidateQueries({ queryKey: ['notices', user.id] }),
   })
   return <>
@@ -345,18 +348,25 @@ function Notices({ user }: { user: Session }) {
 export function useIncidentAccount() {
   const cache = useQueryClient()
   const go = useNavigate()
-  const session = useQuery({ queryKey: ['operations-session'], staleTime: 0, refetchOnWindowFocus: true,
-    queryFn: async () => {
-      try { return await request<Session>('/session') }
-      catch (error) { if (error instanceof RequestError && error.status === 401) return null; throw error }
-    } })
-  const logout = useMutation({ mutationFn: () => request('/session', { method: 'DELETE', headers: { 'X-CSRF-Token': session.data?.csrf ?? '' } }),
+  const auth = useAgroVisionAuth()
+  const request = useApi()
+  const session = useQuery({
+    queryKey: ['operations-session', auth.sessionId],
+    enabled: !!auth.sessionId,
+    staleTime: 0,
+    refetchInterval: 30_000,
+    queryFn: () => request<Session>('/session'),
+    retry: (count, error) => count < 8 && error instanceof RequestError && error.status === 409,
+    retryDelay: 1500,
+  })
+  const logout = useMutation({
+    mutationFn: auth.signOut,
     onSuccess: () => {
-      for (const key of ['cases', 'case', 'notices']) cache.removeQueries({ queryKey: [key] })
-      cache.setQueryData(['operations-session'], null)
+      cache.clear()
       go('/', { replace: true })
-    } })
-  return { session, logout }
+    },
+  })
+  return { session, logout, auth }
 }
 
 type IncidentAccount = ReturnType<typeof useIncidentAccount>
@@ -370,25 +380,32 @@ export function IncidentToolbar({ account: { session, logout } }: { account: Inc
   </>
 }
 
-export function Operations({ account: { session, logout } }: { account: IncidentAccount }) {
+export function Operations({ account: { session, logout, auth } }: { account: IncidentAccount }) {
   const location = useLocation()
   const user = session.data
-  const from = typeof location.state?.from === 'string' && /^\/incidents\/(new|notifications|[\da-f-]{36})$/i.test(location.state.from)
-    ? location.state.from : '/incidents'
-  const signIn = <Navigate to="/incidents/sign-in" replace state={{ from: location.pathname }} />
-  if (session.isPending) return <Loading label="Checking your session…" />
-  if (session.isError) return <div className="report-stack"><Problem error={session.error} />
-    <div><button className="button button-outline" onClick={() => void session.refetch()}>Try again</button></div></div>
+  const requested = new URLSearchParams(location.search).get('from')
+  const from = requested && /^\/incidents\/(new|notifications|[\da-f-]{36})$/i.test(requested)
+    ? requested : '/incidents'
+  const query = location.pathname === '/incidents' ? '' : '?from=' + encodeURIComponent(location.pathname)
+  const signIn = <Navigate to={'/incidents/sign-in' + query} replace />
+  if (!auth.isLoaded) return <Loading label="Checking your session…" />
+  if (auth.sessionId && session.isPending) return <Loading label="Setting up your AgroVision account…" />
+  if (auth.sessionId && session.isError) return <div className="report-stack">
+    <Problem error={session.error} />
+    <Problem error={logout.error} />
+    <div><button className="button button-outline" onClick={() => void session.refetch()}>Try again</button></div>
+    <div><button className="text-link" disabled={logout.isPending} onClick={() => logout.mutate()}>Sign out</button></div>
+  </div>
   return <>
     <Problem error={logout.error} />
     <Routes>
-      <Route index element={user ? <Queue key={user.id} user={user} /> : signIn} />
-      <Route path="sign-in" element={user ? <Navigate to={destination(user, from)} replace /> : <Auth from={from} />} />
+      <Route index element={user ? <Queue key={user.id + user.role} user={user} /> : signIn} />
+      <Route path="sign-in/*" element={user ? <Navigate to={destination(user, from)} replace /> : <Auth from={from} />} />
+      <Route path="sign-up/*" element={user ? <Navigate to={destination(user, from)} replace /> : <Auth from={from} register />} />
       <Route path="new" element={user ? <NewIncident user={user} /> : signIn} />
       <Route path="notifications" element={user ? <Notices user={user} /> : signIn} />
-      <Route path=":id" element={user ? <Case key={location.pathname} user={user} /> : signIn} />
+      <Route path=":id" element={user ? <Case key={location.pathname + user.id + user.role} user={user} /> : signIn} />
       <Route path="*" element={<Navigate to="/incidents" replace />} />
     </Routes>
   </>
 }
-

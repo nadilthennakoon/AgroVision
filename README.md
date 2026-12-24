@@ -124,7 +124,8 @@ The external audit retained **1,110 of 2,578 decodable images** after label mapp
 Start Docker Desktop and open PowerShell in the repository root. Notebook 08 identifies the
 selected ResNet50 archive. Set a local `POSTGRES_PASSWORD` in your environment or `.env` before
 Compose starts. When using an existing `.env`, add the missing value without replacing the
-file. Use the verified archive in `state/exports/`.
+file. Set up Clerk and officer routing using the [Clerk setup guide](docs/coordination.md#set-up-clerk).
+Use the verified archive in `state/exports/`.
 
 ```powershell
 $release = 'agrovision-resnet50-f52c9a8d97c343bd87086169f4ccf16f-43623fc882'
@@ -135,7 +136,7 @@ $env:AGROVISION_RELEASE_PATH = "./releases/$release"
 docker compose up -d --build --wait
 ```
 
-FastAPI verifies the bundle before loading the model. Signed-in farmers submit a photo as part of a crop report. Officers can inspect provisional photo analysis while reviewing assigned reports. [Open AgroVision](http://127.0.0.1:8080)
+FastAPI verifies the bundle before loading the model. Signed-in farmers submit a photo as part of a crop report. Officers can inspect provisional photo analysis while reviewing assigned reports. [Open AgroVision](http://localhost:8080)
 
 <details>
 <summary>Research inference benchmark</summary>
@@ -202,7 +203,7 @@ npm.cmd exec -- playwright install chromium
 npm.cmd run test:e2e
 ```
 
-Playwright expects AgroVision on port 8080. Use `AGROVISION_E2E_URL` to test another address.
+Playwright expects AgroVision at `http://localhost:8080`. Use `AGROVISION_E2E_URL` to test another address.
 
 For frontend development, set `AGROVISION_RELEASE` to the extracted release directory and run `uv run --no-sync uvicorn app.main:app` from the repository root. Run `npm.cmd run dev` from `frontend/` in another terminal. Vite proxies API calls to port 8000.
 

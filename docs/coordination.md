@@ -14,22 +14,54 @@ chooses what to send and decides the outcome of the case.
 2. Follow the [README steps](../README.md#run-agrovision-locally) to mount the verified
    ResNet50 release and start Compose. The migration job applies Alembic before the application
    starts, and both the database and private attachments have named volumes.
-3. Seed the roles and roster. The operator command prompts locally for account passwords.
-
-   ```powershell
-   docker compose exec worker python -m app.operations.operator seed --farmer farmer@agrovision.example --officer officer@agrovision.example --fallback backup@agrovision.example --crop tomato
-   ```
-
-4. Open [AgroVision](http://127.0.0.1:8080) and select **Report a crop issue**. Sign in as the farmer and
-   submit a synthetic case. In a separate browser profile sign in as the officer. Start review,
-   edit and send a follow-up question, answer as the farmer, then publish the officer's decision.
-   Check the farmer timeline and notification inbox. Local mode uses the real mounted model and
-   simulated assignment and coordination. Invite registration can be enabled with
-   `AGROVISION_INVITE_CODE`.
+3. Complete [Clerk setup](#set-up-clerk) and add an officer to the routing roster.
+4. Open [AgroVision](http://localhost:8080), choose **Report a crop issue**, and create a farmer
+   account. Submit a synthetic case. In a separate browser profile sign in as the officer.
+   Start review, send a follow-up question, answer as the farmer, then publish the officer's
+   decision. Check the farmer timeline and notification inbox. Local mode uses the mounted
+   model and simulated assignment and coordination.
 
 The internal `GET /api/v1/ready` reports the database and model details. Before a release demo,
 check `fixture: false` and confirm the expected `model_version` from inside the backend
 container. The public web proxy serves the report workflow and blocks diagnostic routes.
+
+## Set up Clerk
+
+1. Create a Clerk application. For testing, use a Development instance. Enable email sign-up and
+   email verification in Clerk. Use the same Clerk instance for the publishable key, issuer, and
+   webhook. [Clerk React setup](https://clerk.com/docs/react/getting-started/quickstart)
+2. In the project's ignored `.env` for Compose, or your deployment settings, configure:
+
+   | Variable | Value |
+   | --- | --- |
+   | `VITE_CLERK_PUBLISHABLE_KEY` | The publishable key from Clerk's **API keys** page. This value is public and is set when the frontend is built. |
+   | `CLERK_ISSUER` | The HTTPS origin of the instance's Frontend API under **Domains** in Clerk, for example `https://example.clerk.accounts.dev`. Use the Clerk host, with no path. |
+   | `CLERK_AUTHORIZED_PARTIES` | Exact origins used in the browser, comma-separated without trailing slashes. `http://localhost:8080` and `http://127.0.0.1:8080` are separate origins, and the local template allows both. Include the tunnel origin if users open the app through it. |
+   | `CLERK_WEBHOOK_SIGNING_SECRET` | The signing secret for the specific webhook endpoint in the next step. Put this only in the backend secret store or ignored local `.env`. |
+
+3. In Clerk **Webhooks → Add Endpoint**, use
+   `https://<agrovision-host>/api/v1/webhooks/clerk` and subscribe to `user.created`,
+   `user.updated`, and `user.deleted`. For localhost, forward an HTTPS tunnel to port
+   `8080` and use the tunnel hostname in the endpoint URL. Copy the endpoint's signing secret
+   into the backend configuration. [Clerk webhook setup](https://clerk.com/docs/guides/development/webhooks/syncing)
+4. Back up the existing database before upgrading. Run `docker compose up -d --build` to apply
+   the Alembic migration and build the frontend with its Clerk key. The migration keeps case
+   records and identifiers, disables legacy demo users, and removes local passwords and sessions.
+   A Clerk account with a matching email starts with its own identity. Recovering access to
+   historical demo cases requires an explicit account migration.
+5. Open `/incidents/sign-up` and create your farmer and officer accounts. In Clerk **Users**,
+   select the officer, open **Metadata**, and set **Public metadata** to include
+   `{"role":"officer"}`. An absent or null role is a farmer. Officer access starts after
+   the signed update is applied. Check Clerk's webhook deliveries for a `204` if the app stays
+   on account setup, and replay a failed delivery after correcting its configuration. For users
+   created before the webhook was configured, trigger a profile update in Clerk to sync them.
+6. Copy the officer's Clerk user ID and configure their routing. For example, use the same ID
+   for a specific crop and as a fallback, or use a second officer for the fallback:
+
+   ```powershell
+   docker compose exec worker python -m app.operations.operator roster --officer user_REPLACE_ME --crop tomato --priority 10
+   docker compose exec worker python -m app.operations.operator roster --officer user_REPLACE_ME --crop '*' --priority 100
+   ```
 
 ## Deploy the Choreo integrations
 
@@ -38,10 +70,19 @@ container. The public web proxy serves the report workflow and blocks diagnostic
    Configure API key protection. The build uses [Integration as API](https://choreolabs.com/documentation/integration/latest/get-started/quickstarts/build-integration-api/)
    and the [Ballerina email library](https://central.ballerina.io/ballerina/email/latest).
 2. Set `backendBaseUrl` to the reachable HTTPS AgroVision ingress. Map `callbackKey` to the
-   backend's `AGROVISION_CALLBACK_KEY` secret. Configure `publicSignInUrl`, `smtpHost`,
-   `smtpPort`, `smtpUsername`, `smtpPassword`, and `sandboxRecipient` in the Choreo environment.
-   Use the designated test inbox. The SMTP transport defaults to implicit TLS on port 465.
-   If the sandbox requires STARTTLS, set `smtpImplicitTls=false` and the appropriate port.
+   backend's `AGROVISION_CALLBACK_KEY` secret. Set `publicSignInUrl` and the designated
+   `sandboxRecipient` in **Development → Configure**. Configure one email transport.
+
+   - **Mailtrap Sandbox via HTTPS.** In Mailtrap, open **Email Testing → Sandboxes**, select the
+     inbox, and copy the number at the end of the API send endpoint from **Integration → API**.
+     Set it as `mailtrapSandboxId` in Choreo. Create a token with access to that sandbox in
+     Mailtrap **Settings → API Tokens**. Save it using the Choreo padlock on
+     `mailtrapApiToken`. Setting these two values selects the HTTPS transport.
+     [Mailtrap Sandbox API](https://docs.mailtrap.io/developers/email-sandbox/send-test-emails/send-email-including-templates)
+   - **SMTP.** Set `smtpHost`, `smtpPort`, `smtpUsername`, and `smtpPassword`. The transport
+     defaults to implicit TLS on port 465. For STARTTLS, set `smtpImplicitTls=false` and use the
+     provider's port. With Mailtrap Sandbox SMTP, use `2525` with STARTTLS.
+     [Mailtrap SMTP settings](https://mailtrap.io/fake-smtp-server/)
 3. Set `AGROVISION_MODE=live` in the application. Set `AGROVISION_CHOREO_URL` to the deployed
    base URL including the service base path, `AGROVISION_CHOREO_KEY` to the integration API key,
    and `AGROVISION_CHOREO_KEY_HEADER` to the configured header if it differs from `X-API-Key`.
@@ -56,15 +97,15 @@ container. The public web proxy serves the report workflow and blocks diagnostic
    gateway keys. Use the base path that precedes `/chat/completions`. Enable authentication and
    token limits at the gateway. Check strict JSON responses, the agent's read tool, denied calls,
    and limits on the deployed route. [OpenAI gateway configuration](https://choreolabs.com/documentation/bijira/cloud/ai-gateway/llm/quick-start-guide/)
-5. Set `AGROVISION_SANDBOX_FARMER` to the designated demo farmer email. That account can mark
-   one synthetic submission for sandbox email. AgroVision reserves a single delivery intent per
-   database. The email uses a configured test destination and contains a case reference and a
-   link to sign in. Verify the real callback, the in-app notice, and the one email in the
-   sandbox inbox. Record readiness and outcomes separately for local and deployed environments.
+5. Set `AGROVISION_SANDBOX_EMAIL_ENABLED=true` in the live acceptance environment after
+   configuring the sandbox inbox. Any Clerk farmer can opt in on a synthetic report.
+   AgroVision queues at most one sandbox email per farmer account. Choreo sends it to its
+   configured `sandboxRecipient` and includes the case reference and sign-in link. Verify the
+   callback, the in-app notice, and the email in the sandbox inbox.
 
 Keep external credentials in the environment secret stores. The repository supplies the workflow
 package and application settings. Deployment still depends on a connected project, account
-entitlements, network reachability, and provisioned AI Gateway, SMTP, and Langfuse credentials.
+entitlements, network reachability, and provisioned AI Gateway, email sandbox, and Langfuse credentials.
 The application uses a case-scoped OpenAI read tool. An independent MCP client can be added
 when there is a verified use case for it.
 
@@ -77,10 +118,10 @@ docker compose exec worker python -m app.operations.operator retry-assignment <o
 
 When a case is awaiting assignment, check the roster and the Choreo callback before retrying.
 The retry uses the original operation ID, and the backend allows only an eligible officer and
-one active assignment. If SMTP delivery is uncertain, check the sandbox inbox and provider
+one active assignment. If email delivery is uncertain, check the sandbox inbox and provider
 logs first. Record confirmed receipt with `reconcile-email <operation-id> received`. Use
 `reconcile-email <operation-id> confirmed-unsent` after establishing that the provider did not
-accept the first attempt. One-time email authorization is stored before SMTP dispatch.
+accept the first attempt. One-time email authorization is stored before dispatch.
 
 ## Langfuse evaluation and manual labels
 
@@ -120,8 +161,9 @@ the supported workflow.
 - Backend unit and API checks run with `uv run --locked --extra cpu pytest -q`.
 - In `frontend`, run `npm test` and `npm run build`. Set `AGROVISION_E2E_URL` and the
   `AGROVISION_E2E_FARMER_EMAIL`, `AGROVISION_E2E_FARMER_PASSWORD`, `AGROVISION_E2E_OFFICER_EMAIL`,
-  and `AGROVISION_E2E_OFFICER_PASSWORD` values for the seeded accounts, then run
-  `npm run test:e2e`. Optionally set `AGROVISION_E2E_CHANNEL=msedge` to use an installed Edge.
+  and `AGROVISION_E2E_OFFICER_PASSWORD` values for the synced Clerk accounts, then run
+  `npm run test:e2e`. Use a dedicated Clerk test instance with email and password sign-in.
+  The authenticated browser test skips without the account credentials. Optionally set `AGROVISION_E2E_CHANNEL=msedge` to use an installed Edge.
 - Before the live demo, rerun the workflow with the real release and live Choreo callback,
   verify the sandbox receipt, run the strict agent and judge requests, manually edit a Langfuse
   verdict as Boolean false, and verify it is excluded from judge input and preserved after reruns.

@@ -10,7 +10,7 @@ test('the landing page explains one reporting process', async ({ page }) => {
   expect((await processHeading.boundingBox())!.y).toBeGreaterThanOrEqual(header!.height)
   await expect(page.getByText('An officer reviews your report')).toBeVisible()
   await page.getByRole('region', { name: 'Get help with a crop problem.' }).getByRole('link', { name: 'Report a crop issue' }).click()
-  await expect(page).toHaveURL(/\/incidents\/sign-in$/)
+  await expect(page).toHaveURL(/\/incidents\/sign-in\?from=%2Fincidents%2Fnew$/)
   await expect(page.getByText('Sign in to send a photo and details to an extension officer.')).toBeVisible()
 })
 
@@ -21,7 +21,7 @@ test('retired research and history pages have no public view or API', async ({ p
     await expect(page.getByRole('heading', { name: 'Get help with a crop problem.' })).toBeVisible()
   }
   await page.goto('/detection')
-  await expect(page).toHaveURL(/\/incidents\/sign-in$/)
+  await expect(page).toHaveURL(/\/incidents\/sign-in\?from=%2Fincidents%2Fnew$/)
   for (const path of ['/api/v1/model/info', '/api/v1/model/reports', '/api/v1/classes', '/api/v1/ready']) {
     expect((await request.get(path)).status()).toBe(404)
   }

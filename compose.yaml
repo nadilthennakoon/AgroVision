@@ -4,10 +4,8 @@ x-app: &app
     AGROVISION_MODE: ${AGROVISION_MODE:-local}
     AGROVISION_DATABASE_URL: ${AGROVISION_DATABASE_URL:-postgresql+psycopg://agrovision:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@db:5432/agrovision}
     AGROVISION_ATTACHMENTS: /attachments
-    AGROVISION_SECURE_COOKIES: ${AGROVISION_SECURE_COOKIES:-false}
-    AGROVISION_INVITE_CODE: ${AGROVISION_INVITE_CODE:-}
     AGROVISION_CALLBACK_KEY: ${AGROVISION_CALLBACK_KEY:-}
-    AGROVISION_SANDBOX_FARMER: ${AGROVISION_SANDBOX_FARMER:-}
+    AGROVISION_SANDBOX_EMAIL_ENABLED: ${AGROVISION_SANDBOX_EMAIL_ENABLED:-false}
 
 x-release: &release
   type: bind
@@ -43,6 +41,11 @@ services:
 
   backend:
     <<: *app
+    environment:
+      <<: *app-env
+      CLERK_ISSUER: ${CLERK_ISSUER:-}
+      CLERK_AUTHORIZED_PARTIES: ${CLERK_AUTHORIZED_PARTIES:-}
+      CLERK_WEBHOOK_SIGNING_SECRET: ${CLERK_WEBHOOK_SIGNING_SECRET:-}
     build:
       context: .
       dockerfile: backend/Dockerfile
@@ -92,6 +95,8 @@ services:
     build:
       context: .
       dockerfile: frontend/Dockerfile
+      args:
+        VITE_CLERK_PUBLISHABLE_KEY: ${VITE_CLERK_PUBLISHABLE_KEY:-}
     depends_on:
       backend:
         condition: service_started

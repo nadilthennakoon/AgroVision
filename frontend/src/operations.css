@@ -32,7 +32,6 @@
 .photo-picker svg { flex: 0 0 auto; }
 .photo-picker small, .report-note small { display: block; margin-top: 3px; color: var(--muted); font-size: .78rem; font-weight: 450; }
 .field-help { font-size: .86rem; color: var(--muted); }
-.auth-toggle { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 9px; padding-top: 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: .89rem; }
 .report-filter { max-width: 270px; }
 .report-list { list-style: none; padding: 0; margin: 0; }
 .report-list li { border-top: 1px solid var(--line); }

@@ -223,16 +223,14 @@ def exercise_cases(sessions, storage, key, facts):
             email="farmer@example.invalid",
             name="Synthetic Farmer",
             role="farmer",
-            password="unused",
         )
         officer = User(
             email="officer@example.invalid",
             name="Synthetic Officer",
             role="officer",
-            password="unused",
         )
         other = User(
-            email="other@example.invalid", name="Another Farmer", role="farmer", password="unused"
+            email="other@example.invalid", name="Another Farmer", role="farmer"
         )
         db.add_all([farmer, officer, other])
         db.flush()

@@ -1,39 +1,63 @@
 import json
+from base64 import b64encode
+from datetime import UTC, datetime
 from io import BytesIO
+from time import time
+from types import SimpleNamespace
 
 import httpx
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from openai import OpenAI
 from PIL import Image
 from sqlalchemy import select
+from standardwebhooks.webhooks import Webhook
 
 from backend.app.main import create_app
-from backend.app.operations import coordination
-from backend.app.operations.api import PASSWORDS
+from backend.app.operations import clerk_auth, coordination
 from backend.app.operations.db import Base, Job, OfficerRoster, User, identifier
 from backend.app.operations.evaluation import REVISION, compare, judge_input, run_scenario
 from backend.app.operations.settings import Settings
 from backend.app.operations.worker import Worker, claim
 
+ISSUER = "https://clerk.example.invalid"
+ORIGIN = "https://agrovision.example.invalid"
+WEBHOOK_SECRET = "whsec_" + b64encode(b"agrovision-test-key-only").decode()
+
+
+@pytest.fixture(scope="module")
+def signing_key():
+    return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
 
 @pytest.fixture
-def portal(tmp_path):
+def portal(tmp_path, monkeypatch, signing_key):
+    monkeypatch.setattr(
+        clerk_auth, "jwks",
+        lambda issuer: SimpleNamespace(
+            get_signing_key_from_jwt=lambda token: SimpleNamespace(key=signing_key.public_key())
+        ),
+    )
     settings = Settings(
         database_url=f"sqlite:///{(tmp_path / 'app.db').as_posix()}",
         attachments=tmp_path / "uploads",
-        secure_cookies=False,
+        clerk_issuer=ISSUER,
+        clerk_authorized_parties=(ORIGIN,),
+        clerk_webhook_signing_secret=WEBHOOK_SECRET,
         mode="live",
-        sandbox_farmer="farmer@example.invalid",
+        sandbox_email_enabled=True,
         callback_key="test-callback",
     )
     app = create_app(release=tmp_path / "missing", settings=settings)
     factory = app.state.db_sessions
     Base.metadata.create_all(factory.kw["bind"])
     with factory.begin() as db:
-        password = PASSWORDS.hash("test-password-only")
         for name, role in [("farmer", "farmer"), ("other", "farmer"), ("officer", "officer")]:
-            db.add(User(email=f"{name}@example.invalid", name=name, role=role, password=password))
+            db.add(User(
+                email=f"{name}@example.invalid", name=name, role=role, clerk_user_id=f"user_{name}"
+            ))
         db.flush()
         officer = db.scalar(select(User).where(User.role == "officer"))
         db.add(OfficerRoster(officer_id=officer.id, crop="tomato", priority=1))
@@ -42,13 +66,39 @@ def portal(tmp_path):
         yield farmer, TestClient(app), TestClient(app), factory, officer_id, settings
 
 
-def sign_in(client, name):
-    response = client.post(
-        "/api/v1/session",
-        json={"email": f"{name}@example.invalid", "password": "test-password-only"},
-    )
+def bearer(signing_key, name, **overrides):
+    timestamp = int(time())
+    claims = {
+        "iss": ISSUER, "azp": ORIGIN, "sub": f"user_{name}", "sid": f"sess_{name}",
+        "exp": timestamp + 60, "iat": timestamp, "nbf": timestamp,
+    }
+    return {"Authorization": "Bearer " + jwt.encode(
+        {**claims, **overrides}, signing_key, algorithm="RS256", headers={"kid": "test"},
+    )}
+
+
+def sign_in(client, name, signing_key):
+    headers = bearer(signing_key, name)
+    response = client.get("/api/v1/session", headers=headers)
     assert response.status_code == 200, response.text
-    return {"X-CSRF-Token": response.json()["csrf"]}
+    client.headers.update(headers)
+    return headers
+
+
+def deliver(client, kind, data, *, signed=True):
+    message_id, timestamp = identifier(), int(time())
+    body = json.dumps({"type": kind, "data": data})
+    signature = Webhook(WEBHOOK_SECRET).sign(
+        message_id, datetime.fromtimestamp(timestamp, UTC), body
+    )
+    return client.post(
+        "/api/v1/webhooks/clerk",
+        content=body,
+        headers={
+            "svix-id": message_id, "svix-timestamp": str(timestamp),
+            "svix-signature": signature if signed else "v1,invalid",
+        },
+    )
 
 
 def report(client, headers, key, text="Spots appeared yesterday", *, demo=False):
@@ -62,12 +112,12 @@ def report(client, headers, key, text="Spots appeared yesterday", *, demo=False)
     )
 
 
-def test_incident_lifecycle_checks_case_ownership_and_human_approval(portal):
+def test_incident_lifecycle_checks_case_ownership_and_human_approval(portal, signing_key):
     farmer, officer, other, factory, _, settings = portal
-    farmer_token = sign_in(farmer, "farmer")
-    officer_token = sign_in(officer, "officer")
-    sign_in(other, "other")
-    assert report(farmer, {}, "test-report-one").status_code == 403
+    assert report(farmer, {}, "test-report-one").status_code == 401
+    farmer_token = sign_in(farmer, "farmer", signing_key)
+    officer_token = sign_in(officer, "officer", signing_key)
+    sign_in(other, "other", signing_key)
     created = report(farmer, farmer_token, "test-report-one")
     assert created.status_code == 201, created.text
     case = created.json()
@@ -156,9 +206,9 @@ def test_incident_lifecycle_checks_case_ownership_and_human_approval(portal):
     assert {row["kind"] for row in notices} == {"assigned", "information_requested", "resolved"}
 
 
-def test_choreo_callback_replay_and_one_time_email_authorization(portal):
+def test_choreo_callback_replay_and_one_time_email_authorization(portal, signing_key):
     farmer, _, _, factory, officer_id, _ = portal
-    farmer_token = sign_in(farmer, "farmer")
+    farmer_token = sign_in(farmer, "farmer", signing_key)
     incident = report(farmer, farmer_token, "test-email-case", demo=True).json()["id"]
     base = "/api/v1/internal/workflow"
     auth = {"Authorization": "Bearer test-callback"}
@@ -191,6 +241,71 @@ def test_choreo_callback_replay_and_one_time_email_authorization(portal):
     )
     assert farmer.post(base + "/email-authorization", headers=auth, json=permit).status_code == 200
     assert farmer.post(base + "/email-authorization", headers=auth, json=permit).status_code == 409
+
+
+def test_clerk_webhooks_sync_default_role_updates_and_deletion(portal, signing_key):
+    client, _, _, factory, _, _ = portal
+    headers = bearer(signing_key, "new")
+    path = "/api/v1/session"
+    profile = {
+        "id": "user_new", "first_name": "New", "last_name": "Farmer",
+        "primary_email_address_id": "id_primary",
+        "email_addresses": [{"id": "id_primary", "email_address": "farmer@example.invalid"}],
+        "public_metadata": {"role": None},
+        "unsafe_metadata": {"role": "officer"},
+        "updated_at": 100,
+    }
+    assert client.get(path, headers={}).status_code == 401
+    assert client.get(path, headers=bearer(signing_key, "new", azp="https://other.example")).status_code == 401
+    assert client.get(path, headers=bearer(signing_key, "new", exp=1)).status_code == 401
+    assert client.get(path, headers=bearer(signing_key, "new", sts="pending")).status_code == 401
+    assert client.get(path, headers=headers).status_code == 409
+    assert deliver(client, "user.created", profile, signed=False).status_code == 400
+    assert client.get(path, headers=headers).status_code == 409
+    assert deliver(client, "user.created", profile).status_code == 204
+    farmer = client.get(path, headers=headers).json()
+    assert farmer["role"] == "farmer" and farmer["sandbox_demo"] is True
+    assert farmer["id"] != client.get(path, headers=bearer(signing_key, "farmer")).json()["id"]
+    promoted = {**profile, "public_metadata": {"role": "officer"}, "updated_at": 200}
+    assert deliver(client, "user.updated", promoted).status_code == 204
+    assert deliver(client, "user.created", profile).status_code == 204
+    officer = client.get(path, headers=headers).json()
+    assert officer["id"] == farmer["id"]
+    assert officer["role"] == "officer" and officer["sandbox_demo"] is False
+    assert report(client, headers, "officer-denied", demo=True).status_code == 403
+    assert deliver(client, "user.updated", {**profile, "updated_at": 300}).status_code == 204
+    assert client.get(path, headers=headers).json()["role"] == "farmer"
+    assert deliver(client, "user.deleted", {"id": profile["id"]}).status_code == 204
+    assert deliver(client, "user.updated", {**promoted, "updated_at": 400}).status_code == 204
+    assert client.get(path, headers=headers).status_code == 403
+    with factory() as db:
+        user = db.get(User, farmer["id"])
+        assert user.clerk_deleted and user.email is None
+
+
+def test_sandbox_email_is_deduplicated_per_farmer(portal, signing_key):
+    farmer, _, other, factory, officer_id, _ = portal
+    auth = {"Authorization": "Bearer test-callback"}
+    first_headers = sign_in(farmer, "farmer", signing_key)
+    second_headers = sign_in(other, "other", signing_key)
+    for client, headers, key in [
+        (farmer, first_headers, "farmer-first"),
+        (farmer, first_headers, "farmer-second"),
+        (other, second_headers, "other-first"),
+    ]:
+        created = report(client, headers, key, demo=True)
+        assert created.status_code == 201
+        incident_id = created.json()["id"]
+        with factory() as db:
+            operation_id = db.scalar(
+                select(Job.id).where(Job.incident_id == incident_id, Job.kind == "assignment")
+            )
+        result = client.post("/api/v1/internal/workflow/assignment", headers=auth, json={
+            "operation_id": operation_id, "incident_id": incident_id, "officer_id": officer_id,
+        })
+        assert result.status_code == 200, result.text
+    with factory() as db:
+        assert len(db.scalars(select(Job).where(Job.kind == "sandbox_email")).all()) == 2
 
 
 def test_comparison_uses_only_boolean_labels_matching_the_reviewed_execution():
