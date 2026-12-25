@@ -1,14 +1,14 @@
 import { SignIn, SignUp } from '@clerk/react'
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowLeft, ArrowRight, Bell, Check, ClipboardList, ImagePlus, Plus } from 'lucide-react'
+import { ArrowLeft, Bell, Check, ChevronRight, ClipboardList, ImagePlus, LogOut, MapPin, Plus, Send, Sprout } from 'lucide-react'
 import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { useApi, useApiFetch, RequestError, type Prediction } from './api'
 import { useAgroVisionAuth } from './clerk'
 import { dateTime, Empty, ErrorNote, Heading, Loading, percent } from './ui'
 import './operations.css'
 
-type Session = { id: string; name: string; role: 'farmer' | 'officer'; sandbox_demo: boolean }
+type Session = { id: string; name: string; role: 'farmer' | 'officer' }
 type Incident = { id: string; crop: string; state: string; version: number; created_at: string; priority?: string | null }
 type Draft = { summary: string; proposed_question: string | null; review_priority: string; mode: string }
 type CaseDetail = Incident & {
@@ -44,9 +44,13 @@ function Problem({ error }: { error: unknown }) {
   return error ? <ErrorNote message={error instanceof Error ? error.message : 'Something went wrong. Please try again.'} /> : null
 }
 
-function State({ value, farmer }: { value: string; farmer?: boolean }) {
+function statusLabel(value: string, farmer: boolean) {
+  return farmer && value === 'awaiting_farmer_information' ? 'Your reply is needed' : display(value)
+}
+
+function State({ value, farmer }: { value: string; farmer: boolean }) {
   return <span className="report-state" data-state={value}>
-    {farmer && value === 'awaiting_farmer_information' ? 'Your reply is needed' : display(value)}
+    {statusLabel(value, farmer)}
   </span>
 }
 
@@ -86,17 +90,20 @@ function Queue({ user }: { user: Session }) {
       {farmer && <Link className="button button-primary" to="/incidents/new"><Plus size={19} aria-hidden="true" /> Report a crop issue</Link>}
     </div>
     <Panel title={farmer ? 'Your crop reports' : 'Assigned reports'}>
-      {!farmer && <label className="report-filter">Status
+      {cases.isSuccess && cases.data.items.length > 0 && <label className="report-filter">
+        {offset || cases.data.has_more ? 'Status on this page' : 'Status'}
         <select value={filter} onChange={event => setFilter(event.target.value)}>
-          <option value="all">All statuses</option>{Object.entries(states).map(([state, label]) => <option value={state} key={state}>{label}</option>)}
+          <option value="all">All statuses</option>
+          {Object.keys(states).map(state => <option value={state} key={state}>{statusLabel(state, farmer)}</option>)}
         </select>
       </label>}
       <Problem error={cases.error} />
       {cases.isPending && <Loading label="Loading reports…" />}
       {cases.isSuccess && (rows.length ? <ul className="report-list">{rows.map(row => <li key={row.id}>
         <Link className="report-row" to={'/incidents/' + row.id}>
+          <span className="row-icon"><Sprout size={22} aria-hidden="true" /></span>
           <span className="report-row-text"><strong>{row.crop}</strong><small>{dateTime(row.created_at)}{row.priority === 'needs_attention' ? ' · Needs attention' : ''}</small></span>
-          <State value={row.state} farmer={farmer} /><ArrowRight size={17} aria-hidden="true" />
+          <State value={row.state} farmer={farmer} /><ChevronRight size={20} aria-hidden="true" />
         </Link>
       </li>)}</ul> : <Empty title={filter === 'all' ? 'No reports yet' : 'No matching reports'}>
         {filter !== 'all' ? 'Choose another status to see more reports.' : farmer ? 'After you report a crop issue, it will appear here.' : 'Reports assigned to you will appear here.'}
@@ -167,7 +174,7 @@ function NewIncident({ user }: { user: Session }) {
         <legend className="visually-hidden">Photo and crop details</legend>
         <h2>Add a crop photo</h2>
         <label className="photo-picker">
-          <input type="file" name="image" accept="image/jpeg,image/png,image/webp" aria-label="Crop photo" aria-describedby="photo-help"
+          <input type="file" name="image" accept="image/jpeg,image/png,image/webp" aria-label="Crop photo" aria-describedby="photo-help photo-format"
             onChange={event => {
               const next = event.target.files?.[0]
               const error = next ? photoError(next) : ''
@@ -175,10 +182,12 @@ function NewIncident({ user }: { user: Session }) {
               setPhoto(error ? undefined : next)
               if (error) event.target.value = ''
             }} />
-          {preview ? <img src={preview} alt="Selected crop photo" /> : <ImagePlus size={28} aria-hidden="true" />}
-          <span><strong>{preview ? 'Change photo' : 'Take or choose a photo'}</strong>{photo && <small>{photo.name}</small>}</span>
+          {preview ? <img src={preview} alt="Selected crop photo" /> : <ImagePlus size={32} aria-hidden="true" />}
+          <span><strong>{preview ? 'Change photo' : 'Take or choose a photo'}</strong>
+            <small id="photo-format">{photo ? photo.name : 'JPEG, PNG, or WebP up to 8 MB'}</small>
+          </span>
         </label>
-        <p className="field-help" id="photo-help">Photograph the affected part in good light. Use JPEG, PNG, or WebP up to 8 MB.</p>
+        <p className="field-help" id="photo-help">Photograph the affected part in good light.</p>
         {invalidImage && <ErrorNote message={invalidImage} />}
         <hr />
         <h2>Tell us what you noticed</h2>
@@ -187,11 +196,10 @@ function NewIncident({ user }: { user: Session }) {
         <label className="report-check"><input name="consent" type="checkbox" value="true" checked={consent}
           onChange={event => setConsent(event.target.checked)} /> Include a general location with my report</label>
         {consent && <label>General location<input name="location" maxLength={120} placeholder="District or region" /></label>}
-        {user.sandbox_demo && <label className="report-check"><input name="sandbox_demo" type="checkbox" value="true" /> Send a sandbox assignment email for this test report</label>}
       </fieldset>
       <p className="field-help">You can check for updates and answer any questions in My reports.</p>
       <Problem error={mutation.error} />
-      <button className="button button-primary" disabled={mutation.isPending}>{mutation.isPending ? 'Sending report…' : 'Send report'}<ArrowRight size={17} aria-hidden="true" /></button>
+      <button className="button button-primary" disabled={mutation.isPending}><Send size={18} aria-hidden="true" />{mutation.isPending ? 'Sending report…' : 'Send report'}</button>
     </form>
   </div>
 }
@@ -292,7 +300,7 @@ function Case({ user }: { user: Session }) {
         </Panel>}
         <Panel title="What was reported">
           <p>{data.symptoms}</p>
-          {data.location && <p className="field-help">Shared location · {data.location}</p>}
+          {data.location && <p className="field-help report-location"><MapPin size={16} aria-hidden="true" />{data.location}</p>}
           {data.attachments.map(attachment => <CasePhoto key={attachment}
             user={user} path={'/incidents/' + data.id + '/attachments/' + attachment} />)}
         </Panel>
@@ -336,8 +344,9 @@ function Notices({ user }: { user: Session }) {
       <Problem error={query.error || mark.error} />{query.isPending && <Loading label="Loading updates…" />}
       {query.isSuccess && (query.data.items.length ? <ul className="report-list report-notices">{query.data.items.map(item => <li key={item.id}>
         <Link className="report-row" to={'/incidents/' + item.incident_id}>
+          <span className="row-icon"><Bell size={20} aria-hidden="true" /></span>
           <span className="report-row-text"><strong>{display(item.kind)}</strong><small>{dateTime(item.created_at)}</small></span>
-          <ArrowRight size={17} aria-hidden="true" />
+          <ChevronRight size={20} aria-hidden="true" />
         </Link>
         {!item.seen && <button className="text-link" disabled={mark.isPending} onClick={() => mark.mutate(item.id)}>Mark as read</button>}
       </li>)}</ul> : <Empty title="No updates yet">Questions and decisions from your reports will appear here.</Empty>)}
@@ -376,7 +385,7 @@ export function IncidentToolbar({ account: { session, logout } }: { account: Inc
   return <>
     <NavLink end className="site-nav-link" to="/incidents"><ClipboardList size={17} aria-hidden="true" />{session.data.role === 'farmer' ? 'My reports' : 'Review reports'}</NavLink>
     <NavLink className="site-nav-link" to="/incidents/notifications"><Bell size={17} aria-hidden="true" />Updates</NavLink>
-    <button className="site-nav-link" disabled={logout.isPending} onClick={() => logout.mutate()}>Sign out</button>
+    <button className="site-nav-link" disabled={logout.isPending} onClick={() => logout.mutate()}><LogOut size={17} aria-hidden="true" />Sign out</button>
   </>
 }
 

@@ -11,10 +11,12 @@ AgroVision helps farmers report crop problems and receive guidance from agricult
 Choose **Report a crop issue** from the landing page to sign in and send a crop photo. The controlled demonstration stores
 reports in PostgreSQL, queues the preserved classifier and automatic officer assignment, and
 tracks officer-approved follow-up through human review and resolution. The local adapters
-simulate Choreo and OpenAI. The live environment uses Choreo for routing and one sandbox
-assignment email, AI Gateway for OpenAI, and Langfuse for traces and independent judge scores.
+simulate Choreo and OpenAI. The live environment uses Choreo for routing, Resend for officer
+assignment emails, AI Gateway for OpenAI, and Langfuse for traces and independent judge scores.
 
 [Set up the demo, run verification, and connect live services](docs/coordination.md)
+
+[Langfuse judge results and metrics](docs/langfuse-judge-results.md)
 
 ## What the project covers
 

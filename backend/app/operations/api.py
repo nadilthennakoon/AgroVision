@@ -60,10 +60,6 @@ class Body(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
-def sandbox_available(settings, user):
-    return settings.mode == "live" and settings.sandbox_email_enabled and user.role == "farmer"
-
-
 @router.get("/session")
 def current_session(request: Request, response: Response, current: Current):
     response.headers["Cache-Control"] = "no-store"
@@ -71,7 +67,6 @@ def current_session(request: Request, response: Response, current: Current):
         "id": current.id,
         "name": current.name,
         "role": current.role,
-        "sandbox_demo": sandbox_available(request.app.state.settings, current),
     }
 
 
@@ -130,7 +125,6 @@ def submit_incident(
     symptoms: Annotated[str, Form(min_length=1, max_length=2500)],
     location: Annotated[str, Form(max_length=120)] = "",
     consent: Annotated[bool, Form()] = False,
-    sandbox_demo: Annotated[bool, Form()] = False,
 ):
     user = current
     if user.role != "farmer":
@@ -140,10 +134,6 @@ def submit_incident(
             422, "invalid_incident", "Enter crop and symptoms, and consent if adding location."
         )
     settings = request.app.state.settings
-    if sandbox_demo and not sandbox_available(settings, user):
-        raise CaseError(
-            403, "sandbox_unavailable", "This account cannot mark a sandbox email case."
-        )
     try:
         if len(image) != 1:
             raise CaseError(422, "invalid_image_count", "Provide one image.")
@@ -157,7 +147,6 @@ def submit_incident(
             symptoms.strip(),
             location.strip() or None,
             consent,
-            sandbox_demo,
             data,
         )
     except ImageError as exc:
@@ -325,7 +314,11 @@ def require_choreo(request):
 @router.post("/internal/workflow/assignment")
 def choreo_assignment(data: AssignmentResult, request: Request, db: DB):
     require_choreo(request)
-    row = cases.assign(db, str(data.operation_id), str(data.incident_id), str(data.officer_id))
+    row = cases.assign(
+        db, str(data.operation_id), str(data.incident_id), str(data.officer_id),
+        single_officer_fallback=request.app.state.settings.single_officer_fallback,
+        notify_officer=True,
+    )
     db.commit()
     return {"assignment_id": row.id}
 
@@ -336,32 +329,32 @@ class EmailAuthorization(Body):
     lease_token: UUID
 
 
-@router.post("/internal/workflow/email-authorization")
+@router.post("/internal/workflow/assignment-email")
 def authorize_email(data: EmailAuthorization, request: Request, db: DB):
     require_choreo(request)
-    if not request.app.state.settings.sandbox_email_enabled:
-        raise CaseError(403, "sandbox_unavailable", "Sandbox email is disabled.")
     job = db.scalar(
         select(Job)
         .where(
             Job.id == str(data.operation_id),
             Job.incident_id == str(data.incident_id),
-            Job.kind == "sandbox_email",
+            Job.kind == "assignment_email",
             Job.status == "running",
             Job.lease_token == str(data.lease_token),
             Job.lease_until > now(),
         )
         .with_for_update()
     )
-    if (
-        not job
-        or job.external_started_at
-        or not db.scalar(cases.active_assignment(str(data.incident_id)))
-    ):
+    if not job or job.external_started_at:
         raise CaseError(409, "email_unavailable", "This email operation cannot be dispatched.")
+    assignment = db.scalar(cases.active_assignment(job.incident_id))
+    officer = db.get(User, assignment.officer_id) if assignment else None
+    if not officer or not officer.active or officer.role != "officer":
+        raise CaseError(422, "officer_unavailable", "The assigned officer is unavailable.")
+    if not officer.email or not officer.email_verified:
+        raise CaseError(422, "email_unverified", "The officer needs a verified primary email.")
     job.external_started_at = now()
     db.commit()
-    return {"authorized": True}
+    return {"recipient": officer.email, "incident_id": job.incident_id}
 
 
 @router.get("/ready")

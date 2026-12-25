@@ -59,9 +59,14 @@ def session_subject(settings, authorization):
     return claims["sub"]
 
 
+class EmailVerification(BaseModel):
+    status: str | None = None
+
+
 class ClerkEmail(BaseModel):
     id: ClerkId
     email_address: Annotated[str, Field(min_length=1, max_length=254)]
+    verification: EmailVerification | None = None
 
 
 class ClerkProfile(BaseModel):
@@ -113,20 +118,24 @@ def sync_user(db, event):
 
     values = {
         "email": None,
+        "email_verified": False,
         "name": "Deleted user",
         "role": "farmer",
         "active": False,
         "clerk_deleted": deleted,
     }
     if isinstance(profile, ClerkProfile):
-        email = next(
-            (item.email_address for item in profile.email_addresses
+        primary = next(
+            (item for item in profile.email_addresses
              if item.id == profile.primary_email_address_id),
             None,
         )
         name = " ".join(part.strip() for part in (profile.first_name, profile.last_name) if part)
         values.update(
-            email=email,
+            email=primary.email_address if primary else None,
+            email_verified=bool(
+                primary and primary.verification and primary.verification.status == "verified"
+            ),
             name=(name.strip() or "AgroVision user")[:80],
             role="officer" if profile.public_metadata.get("role") == "officer" else "farmer",
             active=not (profile.banned or profile.locked),

@@ -11,11 +11,11 @@ class Settings:
     clerk_authorized_parties: tuple[str, ...] = ()
     clerk_webhook_signing_secret: str = ""
     mode: str = "local"
+    single_officer_fallback: bool = False
     choreo_url: str = ""
     choreo_key: str = ""
     choreo_key_header: str = "X-API-Key"
     callback_key: str = ""
-    sandbox_email_enabled: bool = False
     langfuse_url: str = ""
     langfuse_public_key: str = ""
     langfuse_secret_key: str = ""
@@ -36,11 +36,11 @@ class Settings:
             ),
             clerk_webhook_signing_secret=getenv("CLERK_WEBHOOK_SIGNING_SECRET", ""),
             mode=mode,
+            single_officer_fallback=getenv("AGROVISION_SINGLE_OFFICER_FALLBACK", "").lower() == "true",
             choreo_url=getenv("AGROVISION_CHOREO_URL", ""),
             choreo_key=getenv("AGROVISION_CHOREO_KEY", ""),
             choreo_key_header=getenv("AGROVISION_CHOREO_KEY_HEADER", "X-API-Key"),
             callback_key=getenv("AGROVISION_CALLBACK_KEY", ""),
-            sandbox_email_enabled=getenv("AGROVISION_SANDBOX_EMAIL_ENABLED", "").lower() == "true",
             langfuse_url=getenv("AGROVISION_LANGFUSE_URL", ""),
             langfuse_public_key=getenv("AGROVISION_LANGFUSE_PUBLIC_KEY", ""),
             langfuse_secret_key=getenv("AGROVISION_LANGFUSE_SECRET_KEY", ""),

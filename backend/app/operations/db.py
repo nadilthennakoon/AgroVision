@@ -36,6 +36,7 @@ class User(Base):
     __table_args__ = (CheckConstraint("role IN ('farmer', 'officer')", name="known_role"),)
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=identifier)
     email: Mapped[str | None] = mapped_column(String(254))
+    email_verified: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     name: Mapped[str] = mapped_column(String(80))
     role: Mapped[str] = mapped_column(String(12))
     active: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -78,7 +79,6 @@ class Incident(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
     coordination: Mapped[dict | None] = mapped_column(JSON)
     coordination_status: Mapped[str] = mapped_column(String(12), default="pending")
-    sandbox_demo: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class Attachment(Base):
@@ -180,7 +180,7 @@ class Job(Base):
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     lease_token: Mapped[str | None] = mapped_column(String(36))
     last_error: Mapped[str | None] = mapped_column(String(80))
-    dedupe_key: Mapped[str | None] = mapped_column(String(80), unique=True)
+    provider_message_id: Mapped[str | None] = mapped_column(String(128))
     external_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 

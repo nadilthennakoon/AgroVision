@@ -76,7 +76,7 @@ def incident_for(db, incident_id, user, *, lock=False):
     raise CaseError(404, "incident_not_found", "The incident is unavailable.")
 
 
-def assign_candidates(db, incident):
+def assign_candidates(db, incident, *, single_officer_fallback=False):
     crop = incident.crop.casefold()
     rows = db.scalars(
         select(OfficerRoster.officer_id)
@@ -92,10 +92,22 @@ def assign_candidates(db, incident):
             OfficerRoster.officer_id,
         )
     )
-    return list(dict.fromkeys(rows))
+    candidates = list(dict.fromkeys(rows))
+    if candidates or not single_officer_fallback:
+        return candidates
+
+    # An explicit crop restriction on the sole officer still applies.
+    officers = db.scalars(
+        select(User.id).where(User.active.is_(True), User.role == "officer").limit(2)
+    ).all()
+    if len(officers) != 1 or db.scalar(
+        select(OfficerRoster.id).where(OfficerRoster.officer_id == officers[0]).limit(1)
+    ):
+        return []
+    return list(officers)
 
 
-def assign(db, operation_id, incident_id, officer_id):
+def assign(db, operation_id, incident_id, officer_id, *, single_officer_fallback=False, notify_officer=False):
     workflow = db.get(Job, operation_id)
     if not workflow or workflow.kind != "assignment" or workflow.incident_id != incident_id:
         raise CaseError(404, "operation_not_found", "The assignment operation is unavailable.")
@@ -107,7 +119,9 @@ def assign(db, operation_id, incident_id, officer_id):
                 409, "assignment_conflict", "This operation already assigned an officer."
             )
         return assigned
-    if incident.state != "submitted" or officer_id not in assign_candidates(db, incident):
+    if incident.state != "submitted" or officer_id not in assign_candidates(
+        db, incident, single_officer_fallback=single_officer_fallback
+    ):
         raise CaseError(
             409, "assignment_conflict", "The incident or officer is unavailable for assignment."
         )
@@ -122,36 +136,26 @@ def assign(db, operation_id, incident_id, officer_id):
         recipients=(officer_id, incident.farmer_id),
         operation_id=operation_id,
     )
-    if incident.sandbox_demo:
-        dedupe_key = f"sandbox_assignment:{incident.farmer_id}"
-        try:
-            with db.begin_nested():
-                db.add(
-                    Job(
-                        incident_id=incident.id,
-                        kind="sandbox_email",
-                        dedupe_key=dedupe_key,
-                    )
-                )
-                db.flush()
-        except IntegrityError:
-            if not db.scalar(select(Job.id).where(Job.dedupe_key == dedupe_key)):
-                raise
+    if notify_officer:
+        db.add(Job(incident_id=incident.id, kind="assignment_email"))
     return assigned
 
 
-def submit(db, storage: Path, farmer, key, crop, symptoms, location, consent, demo, data):
+def submit(db, storage: Path, farmer, key, crop, symptoms, location, consent, data):
     farmer_id = farmer.id
     checksum = sha256(data).hexdigest()
-    fingerprint = sha256(
-        dumps([crop, symptoms, location, consent, demo, checksum]).encode()
-    ).hexdigest()
+    fields = [crop, symptoms, location, consent]
+    fingerprint = sha256(dumps([*fields, checksum]).encode()).hexdigest()
     same_key = select(Incident).where(
         Incident.farmer_id == farmer.id, Incident.submission_key == key
     )
 
     def compare(prior):
-        if prior.fingerprint != fingerprint:
+        # Older fingerprints included a boolean email preference before the checksum.
+        if prior.fingerprint != fingerprint and not any(
+            prior.fingerprint == sha256(dumps([*fields, flag, checksum]).encode()).hexdigest()
+            for flag in (False, True)
+        ):
             raise CaseError(409, "submission_conflict", "The submission key has already been used.")
         return prior, False
 
@@ -167,7 +171,6 @@ def submit(db, storage: Path, farmer, key, crop, symptoms, location, consent, de
         symptoms=symptoms,
         location=location,
         consent_at=now() if consent else None,
-        sandbox_demo=demo,
     )
     db.add(incident)
     try:

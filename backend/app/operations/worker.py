@@ -47,7 +47,7 @@ def claim(sessions):
         expired_email = db.scalars(
             select(Job)
             .where(
-                Job.kind == "sandbox_email",
+                Job.kind == "assignment_email",
                 Job.status == "running",
                 Job.lease_until <= now(),
             )
@@ -63,7 +63,7 @@ def claim(sessions):
                     and_(Job.status == "pending", Job.available_at <= now()),
                     and_(
                         Job.status == "running",
-                        Job.kind != "sandbox_email",
+                        Job.kind != "assignment_email",
                         Job.lease_until <= now(),
                     ),
                 )
@@ -105,7 +105,9 @@ class Worker:
             prior = db.scalar(active_assignment(incident.id))
             if prior and prior.operation_id == lease.id:
                 return
-            candidates = assign_candidates(db, incident)
+            candidates = assign_candidates(
+                db, incident, single_officer_fallback=self.settings.single_officer_fallback
+            )
         if not candidates:
             raise JobError("no_eligible_officer")
         if self.settings.mode == "live":
@@ -123,7 +125,10 @@ class Worker:
                     raise JobError("assignment_callback_missing")
         else:
             with self.sessions.begin() as db:
-                assign(db, lease.id, lease.incident_id, candidates[0])
+                assign(
+                    db, lease.id, lease.incident_id, candidates[0],
+                    single_officer_fallback=self.settings.single_officer_fallback,
+                )
 
     def run_prediction(self, lease):
         if self.predictor is None:
@@ -150,21 +155,37 @@ class Worker:
         return {**draft.model_dump(), "prompt_version": AGENT_VERSION, "mode": self.settings.mode}
 
     def run_email(self, lease):
-        if self.settings.mode != "live" or not self.settings.sandbox_email_enabled:
-            raise JobError("sandbox_unavailable", terminal=True)
+        if self.settings.mode != "live":
+            raise JobError("email_requires_live_mode", terminal=True)
         result = self.call_choreo(
-            "/assignmentEmail",
+            "/officerEmail",
             {
                 "operation_id": lease.id,
                 "incident_id": lease.incident_id,
                 "lease_token": lease.token,
             },
         )
-        if result.get("status") != "sent":
+        if result.get("status") == "recipient_unavailable":
+            raise JobError("officer_email_unavailable", terminal=True)
+        if result.get("status") == "rejected":
+            status = result.get("provider_status")
+            code = (
+                f"resend_http_{status}"
+                if type(status) is int and 400 <= status < 500
+                else "email_rejected"
+            )
+            raise JobError(code, terminal=True)
+        message_id = result.get("message_id")
+        if (
+            result.get("status") != "sent"
+            or not isinstance(message_id, str)
+            or not 1 <= len(message_id) <= 128
+        ):
             raise JobError("email_receipt_missing", terminal=True)
         with self.sessions() as db:
             if db.get(Job, lease.id).external_started_at is None:
                 raise JobError("email_authorization_missing", terminal=True)
+        return message_id
 
     def finish(self, lease, payload, failure):
         with self.sessions.begin() as db:
@@ -178,10 +199,12 @@ class Worker:
             job.lease_until = job.lease_token = None
             if failure:
                 job.last_error = failure.code
-                if job.kind == "sandbox_email":
-                    job.status = (
-                        "uncertain" if job.external_started_at or not failure.terminal else "failed"
-                    )
+                if (
+                    job.kind == "assignment_email"
+                    and job.external_started_at
+                    and not failure.code.startswith("resend_http_")
+                ):
+                    job.status = "uncertain"
                 elif failure.terminal or job.attempts >= MAX_ATTEMPTS:
                     job.status = "failed"
                 else:
@@ -193,12 +216,24 @@ class Worker:
             incident = db.scalar(
                 select(Incident).where(Incident.id == job.incident_id).with_for_update()
             )
-            if job.kind == "prediction":
+            if job.kind == "assignment_email" and payload:
+                job.provider_message_id = payload
+            elif job.kind == "prediction":
                 row = db.get(PredictionRecord, incident.id)
                 row.status = "ready" if payload else "unavailable"
                 row.result = payload
                 row.model_version = payload["model_version"] if payload else None
-                db.add(Job(incident_id=incident.id, kind="coordination"))
+                notes = db.scalar(
+                    select(Job)
+                    .where(Job.incident_id == incident.id, Job.kind == "coordination")
+                    .with_for_update()
+                )
+                if notes is None:
+                    db.add(Job(incident_id=incident.id, kind="coordination"))
+                elif payload:
+                    notes.status, notes.available_at = "pending", now()
+                    notes.attempts, notes.last_error = 0, None
+                    incident.coordination_status, incident.coordination = "pending", None
                 record(db, incident, f"prediction_{row.status}", operation_id=job.id)
             elif job.kind == "coordination":
                 incident.coordination = payload
@@ -232,8 +267,8 @@ class Worker:
                 payload = self.run_prediction(lease)
             elif lease.kind == "coordination":
                 payload = self.run_coordination(lease, observations)
-            elif lease.kind == "sandbox_email":
-                self.run_email(lease)
+            elif lease.kind == "assignment_email":
+                payload = self.run_email(lease)
             else:
                 raise JobError("unknown_job", terminal=True)
         except JobError as error:

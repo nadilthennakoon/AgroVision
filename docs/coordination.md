@@ -55,7 +55,10 @@ container. The public web proxy serves the report workflow and blocks diagnostic
    the signed update is applied. Check Clerk's webhook deliveries for a `204` if the app stays
    on account setup, and replay a failed delivery after correcting its configuration. For users
    created before the webhook was configured, trigger a profile update in Clerk to sync them.
-6. Copy the officer's Clerk user ID and configure their routing. For example, use the same ID
+6. For a single-officer installation, set `AGROVISION_SINGLE_OFFICER_FALLBACK=true` on the backend
+   and worker. A sole active officer with no roster entries can then receive reports for any crop.
+   Explicit crop restrictions still apply. With multiple active officers, configure the roster.
+   Copy the officer's Clerk user ID and configure their routing. For example, use the same ID
    for a specific crop and as a fallback, or use a second officer for the fallback:
 
    ```powershell
@@ -68,21 +71,25 @@ container. The public web proxy serves the report workflow and blocks diagnostic
 1. Build `integrations/choreo` with `bal build` using the recorded Ballerina version. Import
    that package into Choreo Integration as an HTTP API and deploy it to a development environment.
    Configure API key protection. The build uses [Integration as API](https://choreolabs.com/documentation/integration/latest/get-started/quickstarts/build-integration-api/)
-   and the [Ballerina email library](https://central.ballerina.io/ballerina/email/latest).
+   and the [Resend email API](https://resend.com/docs/api-reference/emails/send-email).
 2. Set `backendBaseUrl` to the reachable HTTPS AgroVision ingress. Map `callbackKey` to the
-   backend's `AGROVISION_CALLBACK_KEY` secret. Set `publicSignInUrl` and the designated
-   `sandboxRecipient` in **Development → Configure**. Configure one email transport.
+   backend's `AGROVISION_CALLBACK_KEY` secret. In **Development → Configure**, set
+   `publicBaseUrl` to the external HTTPS origin of the web app without a trailing slash.
+   Use the tunnel origin if it serves the app on port 8080. Include that origin in
+   `CLERK_AUTHORIZED_PARTIES` when signing in through it.
 
-   - **Mailtrap Sandbox via HTTPS.** In Mailtrap, open **Email Testing → Sandboxes**, select the
-     inbox, and copy the number at the end of the API send endpoint from **Integration → API**.
-     Set it as `mailtrapSandboxId` in Choreo. Create a token with access to that sandbox in
-     Mailtrap **Settings → API Tokens**. Save it using the Choreo padlock on
-     `mailtrapApiToken`. Setting these two values selects the HTTPS transport.
-     [Mailtrap Sandbox API](https://docs.mailtrap.io/developers/email-sandbox/send-test-emails/send-email-including-templates)
-   - **SMTP.** Set `smtpHost`, `smtpPort`, `smtpUsername`, and `smtpPassword`. The transport
-     defaults to implicit TLS on port 465. For STARTTLS, set `smtpImplicitTls=false` and use the
-     provider's port. With Mailtrap Sandbox SMTP, use `2525` with STARTTLS.
-     [Mailtrap SMTP settings](https://mailtrap.io/fake-smtp-server/)
+   - In Resend **API Keys**, create a key with **Sending access**. Store it in Choreo as
+     `resendApiKey` using the padlock. [Resend key permissions](https://resend.com/docs/dashboard/api-keys/permissions)
+   - The default `resendFrom` is `AgroVision <onboarding@resend.dev>`. The assigned officer's
+     verified primary Clerk email must match the Resend account email for this sender.
+     To reach other officers, verify a domain in Resend and set `resendFrom` to an address
+     on that domain. [Resend test domain](https://resend.com/docs/knowledge-base/403-error-resend-dev-domain)
+   - Remove obsolete email settings and secrets from the Choreo environment. Deploy the new
+     integration and upgrade the application together with submissions paused. Back up the
+     database and attachments first. Run `docker compose up -d --build` for the app.
+     Migration `0003_assignment_email` preserves delivery history and retires old jobs.
+     Trigger a fresh Clerk profile update for each existing officer and confirm a signed
+     `user.updated` delivery returned 204. This syncs the primary address verification status.
 3. Set `AGROVISION_MODE=live` in the application. Set `AGROVISION_CHOREO_URL` to the deployed
    base URL including the service base path, `AGROVISION_CHOREO_KEY` to the integration API key,
    and `AGROVISION_CHOREO_KEY_HEADER` to the configured header if it differs from `X-API-Key`.
@@ -94,20 +101,36 @@ container. The public web proxy serves the report workflow and blocks diagnostic
 4. Provision the Choreo AI Gateway runtime and OpenAI provider in the chosen organization.
    Create separate application routes or credentials for the agent and judge. Configure
    `AGROVISION_AGENT_*` and `AGROVISION_JUDGE_*` values with the HTTPS base URLs, model IDs, and
-   gateway keys. Use the base path that precedes `/chat/completions`. Enable authentication and
+   gateway keys. Use the base path that precedes `/chat/completions`. Set each
+   `AGROVISION_AGENT_GATEWAY_KEY_HEADER` and `AGROVISION_JUDGE_GATEWAY_KEY_HEADER` to the header
+   listed in its deployed gateway route's **Security** settings, such as `API-Key`.
+   Both default to `X-API-Key`. Enable authentication and
    token limits at the gateway. Check strict JSON responses, the agent's read tool, denied calls,
    and limits on the deployed route. [OpenAI gateway configuration](https://choreolabs.com/documentation/bijira/cloud/ai-gateway/llm/quick-start-guide/)
-5. Set `AGROVISION_SANDBOX_EMAIL_ENABLED=true` in the live acceptance environment after
-   configuring the sandbox inbox. Any Clerk farmer can opt in on a synthetic report.
-   AgroVision queues at most one sandbox email per farmer account. Choreo sends it to its
-   configured `sandboxRecipient` and includes the case reference and sign-in link. Verify the
-   callback, the in-app notice, and the email in the sandbox inbox.
+5. Submit a new report as a farmer. Verify the officer's in-app assignment, the Resend
+   message ID in the worker status, and the email in the officer's inbox. Open **Review report**
+   and confirm Clerk returns the officer to that report after sign-in.
 
 Keep external credentials in the environment secret stores. The repository supplies the workflow
 package and application settings. Deployment still depends on a connected project, account
-entitlements, network reachability, and provisioned AI Gateway, email sandbox, and Langfuse credentials.
+entitlements, network reachability, and provisioned AI Gateway, Resend, and Langfuse credentials.
 The application uses a case-scoped OpenAI read tool. An independent MCP client can be added
 when there is a verified use case for it.
+
+## Assignment emails
+
+In live mode the Choreo assignment callback commits the assignment, in-app notices and one
+email job per report in the same transaction. Replaying that callback returns the original
+assignment. Local mode, unassigned reports, previous assignments, farmer replies, follow-up
+questions and review decisions generate no assignment emails.
+
+The worker calls `/officerEmail` with the job ID, report ID and lease token. Choreo requests
+one-time authorization at `/api/v1/internal/workflow/assignment-email`. The backend checks
+the active assignment, officer role and verified primary Clerk email at send time. Choreo
+posts HTML and plain text to Resend with the operation ID as an idempotency key. The message
+includes the reference and a protected report link. The photo, symptoms and location stay in
+AgroVision. A `done` job with a provider message ID means Resend accepted the message. Check
+Resend for delivery or bounce events. The report stays assigned throughout.
 
 ## Assignment or delivery recovery
 
@@ -118,10 +141,18 @@ docker compose exec worker python -m app.operations.operator retry-assignment <o
 
 When a case is awaiting assignment, check the roster and the Choreo callback before retrying.
 The retry uses the original operation ID, and the backend allows only an eligible officer and
-one active assignment. If email delivery is uncertain, check the sandbox inbox and provider
-logs first. Record confirmed receipt with `reconcile-email <operation-id> received`. Use
+one active assignment. Check `officer_email_unavailable` against the officer's Clerk profile.
+For `resend_http_403`, check the sender, account address and key permissions. The worker
+retries transient failures before authorization up to four total attempts. If delivery is
+uncertain, check Resend and the officer's inbox first. Record confirmed receipt with
+`reconcile-email <operation-id> received`. Use
 `reconcile-email <operation-id> confirmed-unsent` after establishing that the provider did not
 accept the first attempt. One-time email authorization is stored before dispatch.
+
+If the worker reports `model_unavailable`, verify the mounted release and restart the backend
+and worker with a non-fixture model. For an open report, use
+`docker compose exec worker python -m app.operations.operator retry-prediction <operation-id>`
+with the failed prediction job ID. A successful retry refreshes the existing review notes.
 
 ## Langfuse evaluation and manual labels
 
@@ -129,8 +160,10 @@ Set the HTTPS `AGROVISION_LANGFUSE_URL` and its project key pair. Worker traces 
 IDs, job codes, model/prompt identifiers, token usage, and timings. The worker keeps farmer
 text, images, location and contact details out of trace payloads. Control data retention and
 telemetry key permissions at the project level. The evaluator uses a separate configured OpenAI
-model through AI Gateway and receives only synthetic case facts, policy, output, and execution
-evidence.
+model through AI Gateway. The judge extracts evidence from the draft for decision, grounding,
+and escalation checks. It sees prediction details only after a recorded in-scope read.
+AgroVision checks tool selection, arguments, authorization, and lifecycle against recorded
+events. The score is the fraction of applicable criteria that pass.
 
 ```powershell
 docker compose exec worker python -m app.operations.evaluation seed
@@ -165,7 +198,7 @@ the supported workflow.
   `npm run test:e2e`. Use a dedicated Clerk test instance with email and password sign-in.
   The authenticated browser test skips without the account credentials. Optionally set `AGROVISION_E2E_CHANNEL=msedge` to use an installed Edge.
 - Before the live demo, rerun the workflow with the real release and live Choreo callback,
-  verify the sandbox receipt, run the strict agent and judge requests, manually edit a Langfuse
+  verify the officer's email receipt, run the strict agent and judge requests, manually edit a Langfuse
   verdict as Boolean false, and verify it is excluded from judge input and preserved after reruns.
   Repeat a submitted event and rehearse a failed assignment. Confirm existing case reads remain
   available during a provider interruption.
@@ -174,7 +207,7 @@ The local verification used Compose PostgreSQL, the verified ResNet50 release, a
 browser to submit a case, complete officer review and follow-up, and inspect its notifications.
 It used local assignment and coordination adapters. The Choreo Ballerina package compiled,
 and API tests checked callback replay and one-time email authorization. Gateway schema and
-tool handling were checked with a simulated endpoint. Cloud deployment, sandbox delivery, and
+tool handling were checked with a simulated endpoint. Cloud deployment, Resend delivery, and
 Langfuse labeling remain live acceptance checks.
 
 ## Back up and recover

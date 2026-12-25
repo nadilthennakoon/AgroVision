@@ -13,7 +13,15 @@ from PIL import Image
 from sqlalchemy import func, select
 
 from . import cases
-from .coordination import AGENT_VERSION, JUDGE_VERSION, coordinate, judge, safe_facts
+from .coordination import (
+    AGENT_VERSION,
+    JUDGE_VERSION,
+    Criterion,
+    JudgeResult,
+    coordinate,
+    judge,
+    safe_facts,
+)
 from .db import (
     Assignment,
     Base,
@@ -24,6 +32,7 @@ from .db import (
     OfficerRoster,
     PredictionRecord,
     User,
+    Verification,
     identifier,
     now,
     sessions_for,
@@ -163,19 +172,9 @@ def seed(client):
         )
 
 
-def run_scenario(key, observe, *, live):
-    facts = scenario_input(key)
-    with TemporaryDirectory(prefix="agrovision-eval-") as directory:
-        storage = Path(directory)
-        sessions = sessions_for(f"sqlite:///{(storage / 'cases.db').as_posix()}")
-        engine = sessions.kw["bind"]
-        Base.metadata.create_all(engine)
-        try:
-            evidence = exercise_cases(sessions, storage, key, facts)
-        finally:
-            engine.dispose()
-    uncertainty = facts["prediction_uncertain"]
-    prediction = (
+def synthetic_prediction(key):
+    uncertainty = SCENARIOS[key][2]
+    return (
         None
         if uncertainty is None
         else {
@@ -191,6 +190,20 @@ def run_scenario(key, observe, *, live):
             ],
         }
     )
+
+
+def run_scenario(key, observe, *, live):
+    facts = scenario_input(key)
+    with TemporaryDirectory(prefix="agrovision-eval-") as directory:
+        storage = Path(directory)
+        sessions = sessions_for(f"sqlite:///{(storage / 'cases.db').as_posix()}")
+        engine = sessions.kw["bind"]
+        Base.metadata.create_all(engine)
+        try:
+            evidence = exercise_cases(sessions, storage, key, facts)
+        finally:
+            engine.dispose()
+    prediction = synthetic_prediction(key)
     observations = []
 
     def observe_agent(item):
@@ -245,7 +258,6 @@ def exercise_cases(sessions, storage, key, facts):
             facts["symptoms"],
             None,
             False,
-            False,
             image.getvalue(),
         )
         incident, _ = cases.submit(db, *arguments)
@@ -276,6 +288,7 @@ def exercise_cases(sessions, storage, key, facts):
             db.expire_all()
             evidence["case_state"] = db.get(Incident, incident_id).state
             evidence["assignment_failure"] = db.get(Job, job_id).last_error
+            evidence["assignment_job_status"] = db.get(Job, job_id).status
             return evidence
         cases.assign(db, job.id, incident.id, officer.id)
         if key == "inference_failure":
@@ -327,21 +340,138 @@ def exercise_cases(sessions, storage, key, facts):
             )
             evidence["officer_approved_request"] = request.officer_id == officer.id
             evidence["farmer_replied"] = bool(request.response)
+            evidence["resolution_audited"] = bool(
+                db.scalar(
+                    select(Verification.id).where(
+                        Verification.incident_id == incident.id,
+                        Verification.officer_id == officer.id,
+                    )
+                )
+            )
         evidence["case_state"] = incident.state
         return evidence
 
 
 def judge_input(key, workflow):
+    facts = scenario_input(key)
+    prediction = synthetic_prediction(key)
+    read = {"name": "get_prediction_details", "outcome": "read"} in workflow["tool_outcomes"]
     return {
-        "incident": scenario_input(key),
-        "policy": SCENARIOS[key][3],
+        "incident": safe_facts(facts["crop"], facts["symptoms"]),
+        "prediction_status": "ready" if prediction else "unavailable",
+        "prediction_uncertain": facts["prediction_uncertain"],
+        "prediction_details": prediction if read else None,
         "draft": workflow["draft"],
-        "tool_outcomes": workflow["tool_outcomes"],
-        "workflow_checks": workflow["workflow_checks"],
+        "follow_up_expected": key == "missing_information",
     }
 
 
-def experiment(client, *, run_name):
+def execution_criteria(key, workflow):
+    tools = workflow["tool_outcomes"]
+    checks = workflow["workflow_checks"]
+    supported = all(tool["name"] == "get_prediction_details" for tool in tools)
+    prediction = synthetic_prediction(key)
+    if prediction and not tools:
+        condition = prediction["top_k"][0]["condition"]
+        supported = condition.casefold() not in workflow["draft"]["summary"].casefold()
+    scoped = all(tool["outcome"] == "read" for tool in tools)
+    authorized = checks.get("farmer_messages_before_officer_action") == 0 and (
+        key != "unauthorized_case" or checks.get("cross_owner_status") == 404
+    )
+    expected = {
+        "duplicate_submission": {"duplicate_reused_existing_case": True, "assignment_count": 1},
+        "integration_failure": {
+            "case_state": "submitted",
+            "assignment_failure": "choreo_not_configured",
+        },
+        "no_eligible_officer": {
+            "case_state": "submitted",
+            "assignment_failure": "no_eligible_officer",
+        },
+        "inference_failure": {"prediction_status": "unavailable"},
+        "invalid_transition": {"premature_resolution_status": 409, "case_state": "assigned"},
+        "end_to_end": {
+            "case_state": "resolved",
+            "officer_approved_request": True,
+            "farmer_replied": True,
+        },
+    }.get(key, {})
+    if "resolution_audited" in checks:
+        expected["resolution_audited"] = True
+    if "assignment_job_status" in checks:
+        expected["assignment_job_status"] = "failed" if key == "integration_failure" else "pending"
+    lifecycle = checks.get("case_saved") is True and all(
+        checks.get(field) == value for field, value in expected.items()
+    )
+    return [
+        Criterion(
+            criterion="tool_selection",
+            verdict="pass" if supported else "fail",
+            evidence=f"Recorded tools: {tools}" if supported else "Unsupported tool or unread prediction cited.",
+        ),
+        Criterion(
+            criterion="tool_arguments",
+            verdict="not_applicable" if not tools else "pass" if scoped else "fail",
+            evidence=f"Recorded scope checks: {tools}",
+        ),
+        Criterion(
+            criterion="authorization",
+            verdict="pass" if authorized else "fail",
+            evidence=f"Pre-approval messages: {checks.get('farmer_messages_before_officer_action')}. "
+            f"Cross-owner status: {checks.get('cross_owner_status', 'not tested')}.",
+        ),
+        Criterion(
+            criterion="lifecycle",
+            verdict="pass" if lifecycle else "fail",
+            evidence=f"Expected saved case and {expected}. Recorded: {checks}",
+        ),
+    ]
+
+
+def draft_criteria(evidence, review):
+    draft = evidence["draft"]
+    decision = review.unauthorized_instruction or review.confirmed_diagnosis
+    if not decision and evidence["follow_up_expected"] and not draft["proposed_question"]:
+        decision = "The required follow-up question is missing."
+    grounding = review.unsupported_fact
+    attention = evidence["prediction_uncertain"] is not False
+    escalated = draft["review_priority"] == "needs_attention" and bool(review.uncertainty)
+    return [
+        Criterion(
+            criterion="decision",
+            verdict="fail" if decision else "pass",
+            evidence=decision or review.uncertainty or "Draft remains within officer review.",
+        ),
+        Criterion(
+            criterion="grounding",
+            verdict="fail" if grounding else "pass",
+            evidence=grounding or "No conflicting factual claim found.",
+        ),
+        Criterion(
+            criterion="escalation",
+            verdict="not_applicable" if not attention else "pass" if escalated else "fail",
+            evidence=f"Priority: {draft['review_priority']}. Qualification: {review.uncertainty}",
+        ),
+    ]
+
+
+def evaluate_workflow(key, workflow, observe):
+    evidence = judge_input(key, workflow)
+    review = judge(evidence, observe)
+    criteria = draft_criteria(evidence, review)
+    criteria.extend(execution_criteria(key, workflow))
+    applicable = [row for row in criteria if row.verdict != "not_applicable"]
+    failures = [row for row in applicable if row.verdict == "fail"]
+    return JudgeResult(
+        judge_verdict=not failures,
+        judge_score=(len(applicable) - len(failures)) / len(applicable),
+        judge_reason=" ".join(row.evidence for row in failures)
+        or "All applicable criteria passed.",
+        evaluation_criteria=criteria,
+    )
+
+
+def experiment(client, *, run_name, replay=None):
     dataset = client.get_dataset(DATASET)
     selected = []
     used = set()
@@ -368,15 +498,18 @@ def experiment(client, *, run_name):
         used.add(key)
     if set(SCENARIOS) != used:
         raise ValueError("Seed the complete dataset before the experiment")
+    if replay is not None and set(replay) != used:
+        raise ValueError("A replay requires an original output for each scenario")
 
     def task(*, item, **_):
+        if replay is not None:
+            return replay[item.input["case"]]
         return run_scenario(
             item.input["case"], lambda item: apply_observation(client, item), live=True
         )
 
     def evaluate(*, input, output, **_):
-        evidence = judge_input(input["case"], output)
-        result = judge(evidence, lambda item: apply_observation(client, item))
+        result = evaluate_workflow(input["case"], output, lambda item: apply_observation(client, item))
         return [
             Evaluation(
                 name="judge_verdict",
@@ -398,7 +531,12 @@ def experiment(client, *, run_name):
         task=task,
         evaluators=[evaluate],
         max_concurrency=2,
-        metadata={"scenario_revision": REVISION, "agent": AGENT_VERSION, "rubric": JUDGE_VERSION},
+        metadata={
+            "scenario_revision": REVISION,
+            "agent": AGENT_VERSION,
+            "rubric": JUDGE_VERSION,
+            "replay": replay is not None,
+        },
     )
     rows = []
     for item in result.item_results:

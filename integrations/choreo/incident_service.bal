@@ -1,22 +1,23 @@
-import ballerina/email;
 import ballerina/http;
 
 configurable string backendBaseUrl = ?;
 configurable string callbackKey = ?;
-configurable string publicSignInUrl = ?;
-configurable string sandboxRecipient = ?;
-configurable string smtpHost = "";
-configurable string smtpUsername = "";
-configurable string smtpPassword = "";
-configurable int smtpPort = 465;
-configurable boolean smtpImplicitTls = true;
-configurable int mailtrapSandboxId = 0;
-configurable string mailtrapApiToken = "";
+configurable string publicBaseUrl = ?;
+configurable string resendApiKey = ?;
+configurable string resendFrom = "AgroVision <onboarding@resend.dev>";
 
 listener http:Listener integrationListener = http:getDefaultListener();
 final http:Client backend = check new (backendBaseUrl, {timeout: 8});
-final http:Client mailtrapSandbox = check new ("https://sandbox.api.mailtrap.io", {timeout: 5});
-const string ASSIGNMENT_SUBJECT = "AgroVision demo assignment";
+final http:Client resend = check new ("https://api.resend.com", {timeout: 5});
+
+type EmailPermit record {|
+    string recipient;
+    string incident_id;
+|};
+
+type ResendReceipt record {
+    string id;
+};
 
 type AssignmentEvent record {|
     string operation_id;
@@ -32,34 +33,6 @@ type EmailEvent record {|
 
 function callbackHeaders() returns map<string> {
     return {"Authorization": "Bearer " + callbackKey};
-}
-
-function sendMailtrapSandbox(string body) returns error? {
-    json notice = {
-        "from": {"email": "agrovision@example.com", "name": "AgroVision"},
-        "to": [{"email": sandboxRecipient}],
-        "subject": ASSIGNMENT_SUBJECT,
-        "text": body
-    };
-    http:Response receipt = check mailtrapSandbox->post(string `/api/send/${mailtrapSandboxId}`,
-        notice, headers = {
-            "Authorization": "Bearer " + mailtrapApiToken,
-            "User-Agent": "AgroVision-Choreo/0.1"
-        });
-    if receipt.statusCode < 200 || receipt.statusCode >= 300 {
-        return error("Mailtrap Sandbox rejected the email", statusCode = receipt.statusCode);
-    }
-    json result = check receipt.getJsonPayload();
-    if !(result is map<json>) || result["success"] != true {
-        return error("Mailtrap Sandbox did not confirm the email");
-    }
-}
-
-function sendSandboxSmtp(string body) returns error? {
-    email:Security security = smtpImplicitTls ? email:SSL : email:START_TLS_ALWAYS;
-    email:SmtpClient smtp = check new (smtpHost, smtpUsername, smtpPassword,
-        port = smtpPort, security = security);
-    check smtp->sendMessage({to: [sandboxRecipient], subject: ASSIGNMENT_SUBJECT, body});
 }
 
 service /agrovision on integrationListener {
@@ -80,25 +53,44 @@ service /agrovision on integrationListener {
         return {status: "assigned"};
     }
 
-    resource function post assignmentEmail(@http:Payload EmailEvent event) returns json|http:Conflict|error {
-        boolean useMailtrapApi = mailtrapSandboxId != 0 || mailtrapApiToken != "";
-        if useMailtrapApi && (mailtrapSandboxId < 1 || mailtrapApiToken == "") {
-            return error("Set both mailtrapSandboxId and mailtrapApiToken");
+    resource function post officerEmail(@http:Payload EmailEvent event) returns json|http:Conflict|error {
+        if resendApiKey.trim() == "" || !publicBaseUrl.startsWith("https://")
+            || publicBaseUrl.endsWith("/") || publicBaseUrl.includes("\"")
+            || publicBaseUrl.includes("<") || publicBaseUrl.includes(">") {
+            return error("Configure the Resend key and HTTPS public base URL without a trailing slash");
         }
-        if !useMailtrapApi && (smtpHost == "" || smtpUsername == "" || smtpPassword == "") {
-            return error("Configure sandbox SMTP or the Mailtrap Sandbox API");
-        }
-        http:Response permit = check backend->post("/api/v1/internal/workflow/email-authorization", event,
+        http:Response permit = check backend->post("/api/v1/internal/workflow/assignment-email", event,
             headers = callbackHeaders());
+        if permit.statusCode == 422 {
+            return {status: "recipient_unavailable"};
+        }
         if permit.statusCode != 200 {
             return http:CONFLICT;
         }
-        string body = string `Synthetic case ${event.incident_id} has been assigned. Sign in at ${publicSignInUrl}`;
-        if useMailtrapApi {
-            check sendMailtrapSandbox(body);
-        } else {
-            check sendSandboxSmtp(body);
+        EmailPermit details = check (check permit.getJsonPayload()).cloneWithType();
+        if details.incident_id != event.incident_id {
+            return http:CONFLICT;
         }
-        return {status: "sent"};
+        string link = string `${publicBaseUrl}/incidents/${details.incident_id}`;
+        json message = {
+            "from": resendFrom,
+            "to": [details.recipient],
+            "subject": "New crop report assigned to you",
+            "html": assignmentHtml(link, details.incident_id),
+            "text": assignmentText(link, details.incident_id)
+        };
+        http:Response receipt = check resend->post("/emails", message, headers = {
+            "Authorization": "Bearer " + resendApiKey,
+            "Idempotency-Key": "assignment/" + event.operation_id,
+            "User-Agent": "AgroVision-Choreo/1.0"
+        });
+        if receipt.statusCode >= 400 && receipt.statusCode < 500 && receipt.statusCode != 409 {
+            return {status: "rejected", provider_status: receipt.statusCode};
+        }
+        if receipt.statusCode < 200 || receipt.statusCode >= 300 {
+            return error("Resend did not confirm acceptance", statusCode = receipt.statusCode);
+        }
+        ResendReceipt accepted = check (check receipt.getJsonPayload()).cloneWithType();
+        return {status: "sent", message_id: accepted.id};
     }
 }
