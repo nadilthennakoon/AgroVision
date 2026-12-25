@@ -399,6 +399,12 @@ def test_clerk_webhooks_sync_default_role_updates_and_deletion(portal, signing_k
     officer = client.get(path, headers=headers).json()
     assert officer["id"] == farmer["id"]
     assert officer["role"] == "officer"
+    with factory.begin() as db:
+        db.get(User, officer["id"]).email_verified = False
+    assert deliver(client, "user.created", profile).status_code == 204
+    with factory() as db:
+        assert not db.get(User, officer["id"]).email_verified
+    assert deliver(client, "user.updated", promoted).status_code == 204
     with factory() as db:
         user = db.get(User, officer["id"])
         assert user.email == "farmer@example.invalid" and user.email_verified

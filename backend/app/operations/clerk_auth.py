@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 import jwt
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import and_
+from sqlalchemy import and_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from standardwebhooks.webhooks import EmptyWebhookSecretError, Webhook, WebhookVerificationError
@@ -152,4 +152,18 @@ def sync_user(db, event):
             index_elements=[User.clerk_user_id], set_=values, where=where,
         )
     )
+    # A signed replay can supply verification missing from a pre-migration profile.
+    # Only update this flag when the stored revision and primary address match.
+    if values["email_verified"]:
+        db.execute(
+            update(User)
+            .where(
+                User.clerk_user_id == profile.id,
+                User.clerk_deleted.is_(False),
+                User.clerk_updated_at == profile.updated_at,
+                User.email == values["email"],
+                User.email_verified.is_(False),
+            )
+            .values(email_verified=True)
+        )
     db.commit()
