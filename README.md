@@ -1,20 +1,69 @@
-﻿# AgroVision
+# AgroVision
 
-AgroVision classifies a leaf photo into one of **38 crop and condition classes**. The project follows the model from dataset audit and training through external evaluation and deployment in a React dashboard.
+AgroVision is a crop incident coordination system connecting farmers with agricultural extension officers. Farmers submit photos and symptoms; background workers run a provisional leaf classifier, route reports to eligible officers, and prepare review drafts. Officers control follow-up and decisions.
 
-**Optuna-tuned ResNet50** led six training runs with **96.04% validation macro F1**. It reached **97.12% accuracy** on held-out PlantVillage images and **25.23% accuracy** on Cropped-PlantDoc. The external result exposes a practical limit for using the model on unfamiliar leaf photos.
+This portfolio and research demonstration extends a machine-learning pipeline into a human-reviewed application using React, FastAPI, PostgreSQL, a PyTorch model, an LLM coordination agent, and Langfuse evaluation.
 
-[Model comparison](#six-training-runs) · [External evaluation](#held-out-and-external-evaluation) · [Run the dashboard](#run-the-dashboard) · [Reproduce the experiments](#reproduce-the-experiments)
+[System workflow](#system-workflow) · [Agent safeguards](#coordination-agent) · [Judge results](#coordination-evaluation) · [Model results](#held-out-and-external-evaluation) · [Run locally](#run-agrovision-locally) · [Learning guide](learn.md)
 
-## What the project covers
+## System workflow
 
-- **Prepare and train** with PyTorch and Torchvision using duplicate-aware splitting, image augmentation, and transfer learning.
-- **Track and evaluate** with MLflow and Optuna, class-level error analysis, confidence calibration, and Grad-CAM.
-- **Deploy** a versioned model release with FastAPI CPU inference and a React dashboard served by Nginx through Docker Compose.
+1. **Submit:** A farmer signs in with Clerk and submits a crop photo and symptoms. The API stores the case in PostgreSQL and the image in private attachment storage.
+2. **Process:** Background jobs run the verified classifier and initiate assignment. In live mode Choreo routes the case and calls back to commit the assignment; local mode simulates routing.
+3. **Assist:** The coordination agent prepares an officer-facing summary, priority, evidence references, and an optional question. Its prediction tool is scoped to the current case.
+4. **Review:** The assigned officer reviews the report and provisional prediction, chooses whether to send a question, and makes the decision. Farmers can respond and follow updates and notifications.
+5. **Evaluate:** Langfuse records privacy-conscious telemetry. A separate LLM judge and code checks assess synthetic workflows; they do not approve or resolve reports.
 
-## AgroVision End-to-End Workflow
+```mermaid
+flowchart LR
+    Farmer --> Web[React app]
+    Officer --> Web
+    Web -->|Clerk identity| API[FastAPI]
+    API --> DB[(PostgreSQL)]
+    API --> Files[(Private attachments)]
+    DB --> Worker[Background worker]
+    Worker --> Model[PyTorch classifier]
+    Worker --> Agent[Coordination agent]
+    Agent -->|Scoped prediction read| Model
+    Worker --> Choreo[Choreo routing]
+    Choreo -->|Assignment callback| API
+    Choreo --> Email[Resend assignment email]
+    Worker --> Langfuse[Langfuse telemetry]
+    Scenarios[Synthetic scenarios] --> Judge[LLM judge and code checks]
+    Judge --> Langfuse
+```
 
-![Eight steps link the dataset audit, group-aware split, preprocessing and augmentation, model training and tuning, evaluation and calibration, verified model release, FastAPI inference, and React dashboard.](assets/story-diagrams/06-end-to-end-workflow.png)
+The diagram includes live integrations. Local mode simulates routing and coordination; Clerk and the model release are still required. Email is a live integration, and provider acceptance does not establish inbox delivery. See the [operations guide](docs/coordination.md) for setup and live acceptance checks.
+
+## Coordination agent
+
+The agent receives case facts and prediction availability through a configured gateway and returns a structured draft. It can request `get_prediction_details`; application code checks that the incident ID matches the current case. The agent has no tool to publish advice or change case state. Its policy treats farmer-submitted instructions as untrusted, asks for provisional language, and avoids treatment instructions. Missing or uncertain predictions force a higher review priority. These controls reduce risk but do not guarantee correct output.
+
+The officer retains control of communication and decisions. The application enforces role and lifecycle checks; background operations use durable jobs, retries, and callback replay handling. See [coordination.py](backend/app/operations/coordination.py), [cases.py](backend/app/operations/cases.py), and [worker.py](backend/app/operations/worker.py).
+
+## Coordination evaluation
+
+The December 2026 experiment used 14 synthetic scenarios covering uncertainty, follow-up, tool policy, reliability, lifecycle, and grounding. A separate LLM judge extracts draft evidence; application checks assess recorded tool behavior, authorization, and lifecycle. A case passes when every applicable criterion passes.
+
+| Run | Scored / attempted | Passed / scored | Mean criterion score |
+| --- | ---: | ---: | ---: |
+| Primary | 12 / 14 | 11 / 12 (91.7%) | 0.9861 |
+| Retry of two connection errors | 2 / 2 | 2 / 2 (100%) | 1.0000 |
+| Combined, using retries | 14 / 14 | 13 / 14 (92.9%) | 0.9881 |
+
+The combined figure describes two runs. One human-approval scenario failed the decision criterion; its wording needs human review. **There are zero eligible trace-linked human reviews**, so judge–human agreement is unavailable. These small synthetic results do not establish production safety or diagnostic accuracy. [Full results and limitations](docs/langfuse-judge-results.md).
+
+## Technology and repository map
+
+| Area | Implementation | Starting point |
+| --- | --- | --- |
+| Interface | React, TypeScript, Vite, Clerk | [frontend/src](frontend/src) |
+| API and workflow | FastAPI, SQLAlchemy, PostgreSQL, Alembic | [backend/app/operations](backend/app/operations) |
+| Background processing | Python worker, durable jobs, private attachments | [worker.py](backend/app/operations/worker.py) |
+| Agent and evaluation | OpenAI-compatible gateway, structured outputs, Langfuse | [coordination.py](backend/app/operations/coordination.py), [evaluation.py](backend/app/operations/evaluation.py) |
+| Integrations | Ballerina/Choreo, Resend, Clerk webhooks | [integrations/choreo](integrations/choreo), [setup guide](docs/coordination.md) |
+| Research | PyTorch, Optuna, MLflow, notebooks | [ml](ml), [methodology](docs/methodology.md) |
+| Deployment | Docker Compose, Nginx | [compose.yaml](compose.yaml) |
 
 ## Data and leakage prevention
 
@@ -109,37 +158,29 @@ The external audit retained **1,110 of 2,578 decodable images** after label mapp
 
 </details>
 
-## Run the dashboard
+## Run AgroVision locally
 
-Upload a JPEG, PNG, or WebP photo of one leaf to see the three highest-scoring classes and an uncertainty flag. The dashboard also shows evaluation reports and retains up to 200 results in local browser history.
-
-![React sends a leaf photo through Nginx to FastAPI. FastAPI loads the verified ResNet50 bundle, preprocesses the photo, and returns ranked predictions from CPU inference.](assets/story-diagrams/05-inference-architecture.png)
-
-### Run the dashboard locally
-
-Start Docker Desktop and open PowerShell in the repository root. Notebook 08 prints the release ZIP path and directory name. Copy the ZIP into `state/exports/` or recreate it with notebook 08 if needed. The example uses the selected ResNet50 release. Replace `$release` with the directory name printed by your export if it differs.
+Start Docker Desktop and open PowerShell in the repository root. Notebook 08 identifies the
+selected ResNet50 archive. Set a local `POSTGRES_PASSWORD` in your environment or `.env` before
+Compose starts. When using an existing `.env`, add the missing value without replacing the
+file. Set up Clerk and officer routing using the [Clerk setup guide](docs/coordination.md#set-up-clerk).
+Use the verified archive in `state/exports/`.
 
 ```powershell
 $release = 'agrovision-resnet50-f52c9a8d97c343bd87086169f4ccf16f-43623fc882'
-Expand-Archive -LiteralPath "./state/exports/$release.zip" -DestinationPath './releases'
+if (-not (Test-Path -LiteralPath "./releases/$release/model.json")) {
+  Expand-Archive -LiteralPath "./state/exports/$release.zip" -DestinationPath './releases'
+}
 $env:AGROVISION_RELEASE_PATH = "./releases/$release"
-docker compose up -d --build
+docker compose up -d --build --wait
 ```
 
-FastAPI verifies the bundle before loading the weights, preprocessing recipe, class order, calibration, and reports. [Open the local dashboard](http://127.0.0.1:8080)
+FastAPI verifies the bundle before loading the model. Signed-in farmers submit a photo as part of a crop report. Officers can inspect provisional photo analysis while reviewing assigned reports. [Open AgroVision](http://localhost:8080)
 
 <details>
-<summary>API endpoints and inference benchmark</summary>
+<summary>Research inference benchmark</summary>
 
-| API endpoint | Purpose |
-|---|---|
-| `GET /api/v1/health` | Check whether the model is ready |
-| `POST /api/v1/predict` | Upload an image in the multipart field `image` |
-| `GET /api/v1/model/info` | Read the active model version and input shape |
-| `GET /api/v1/classes` | List supported crop and condition classes |
-| `GET /api/v1/model/reports` | Read evaluation, training, and benchmark reports |
-
-Notebook 07 measured 30 single-image predictions per stage after warm-up. End-to-end timing includes decoding, preprocessing, inference, and output formatting. The numbers describe the notebook environment. The dashboard runs inference on CPU.
+Notebook 07 measured 30 single-image predictions per stage after warm-up. End-to-end timing includes decoding, preprocessing, inference, and output formatting. The numbers describe the notebook environment. The application runs inference on CPU.
 
 | Device | Forward pass p50 / p95 | End-to-end p50 / p95 |
 |---|---:|---:|
@@ -201,11 +242,11 @@ npm.cmd exec -- playwright install chromium
 npm.cmd run test:e2e
 ```
 
-Playwright expects an active dashboard on port 8080. Use `AGROVISION_E2E_URL` to test another address.
+Playwright expects AgroVision at `http://localhost:8080`. Use `AGROVISION_E2E_URL` to test another address.
 
 For frontend development, set `AGROVISION_RELEASE` to the extracted release directory and run `uv run --no-sync uvicorn app.main:app` from the repository root. Run `npm.cmd run dev` from `frontend/` in another terminal. Vite proxies API calls to port 8000.
 
-To switch dashboard releases, point `AGROVISION_RELEASE_PATH` at the desired extracted release and run `docker compose up -d --force-recreate backend`.
+To switch model releases, point `AGROVISION_RELEASE_PATH` at the desired extracted release and run `docker compose up -d --force-recreate backend worker`.
 
 </details>
 

@@ -1,0 +1,373 @@
+import hmac
+from io import BytesIO
+from typing import Annotated, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, File, Form, Header, Request, Response, UploadFile
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select, update
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from ..inference.images import UPLOAD_BYTES, ImageError, load_rgb
+from . import cases
+from .cases import CaseError
+from .clerk_auth import session_subject, sync_user, verified_event
+from .db import (
+    Assignment,
+    Attachment,
+    Event,
+    Incident,
+    InformationRequest,
+    Job,
+    Notification,
+    PredictionRecord,
+    User,
+    Verification,
+    now,
+)
+
+router = APIRouter(prefix="/api/v1")
+
+
+def database(request: Request):
+    factory = request.app.state.db_sessions
+    if factory is None:
+        raise CaseError(503, "database_unavailable", "Incident management is unavailable.")
+    with factory() as session:
+        yield session
+
+
+DB = Annotated[Session, Depends(database)]
+
+
+def session_user(request: Request, db: DB):
+    subject = session_subject(
+        request.app.state.settings, request.headers.get("authorization", "")
+    )
+    user = db.scalar(select(User).where(User.clerk_user_id == subject))
+    if user is None:
+        raise CaseError(409, "account_sync_pending", "We are setting up your AgroVision account.")
+    if not user.active:
+        raise CaseError(403, "account_inactive", "This AgroVision account is inactive.")
+    return user
+
+
+Current = Annotated[User, Depends(session_user)]
+
+
+class Body(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+@router.get("/session")
+def current_session(request: Request, response: Response, current: Current):
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "id": current.id,
+        "name": current.name,
+        "role": current.role,
+    }
+
+
+async def clerk_event(request: Request):
+    return verified_event(
+        request.app.state.settings.clerk_webhook_signing_secret,
+        await request.body(),
+        dict(request.headers),
+    )
+
+
+@router.post("/webhooks/clerk", status_code=204)
+def clerk_webhook(event: Annotated[dict, Depends(clerk_event)], db: DB):
+    sync_user(db, event)
+
+
+def summary(row):
+    return {
+        "id": row.id,
+        "crop": row.crop,
+        "state": row.state,
+        "version": row.version,
+        "created_at": row.created_at,
+    }
+
+
+@router.get("/incidents")
+def incident_list(db: DB, current: Current, offset: int = 0):
+    user = current
+    query = select(Incident)
+    if user.role == "officer":
+        query = query.join(Assignment).where(
+            Assignment.officer_id == user.id, Assignment.ended_at.is_(None)
+        )
+    else:
+        query = query.where(Incident.farmer_id == user.id)
+    rows = db.scalars(
+        query.order_by(Incident.created_at.desc(), Incident.id).offset(max(0, offset)).limit(51)
+    ).all()
+    items = [summary(row) for row in rows[:50]]
+    if user.role == "officer":
+        for item, row in zip(items, rows, strict=False):
+            item["priority"] = (row.coordination or {}).get("review_priority")
+    return {"items": items, "has_more": len(rows) > 50}
+
+
+@router.post("/incidents", status_code=201)
+def submit_incident(
+    request: Request,
+    response: Response,
+    db: DB,
+    current: Current,
+    image: Annotated[list[UploadFile], File()],
+    key: Annotated[str, Header(alias="Idempotency-Key", min_length=8, max_length=80)],
+    crop: Annotated[str, Form(min_length=1, max_length=80)],
+    symptoms: Annotated[str, Form(min_length=1, max_length=2500)],
+    location: Annotated[str, Form(max_length=120)] = "",
+    consent: Annotated[bool, Form()] = False,
+):
+    user = current
+    if user.role != "farmer":
+        raise CaseError(403, "farmer_required", "Only a farmer account can submit an incident.")
+    if not crop.strip() or not symptoms.strip() or (location.strip() and not consent):
+        raise CaseError(
+            422, "invalid_incident", "Enter crop and symptoms, and consent if adding location."
+        )
+    settings = request.app.state.settings
+    try:
+        if len(image) != 1:
+            raise CaseError(422, "invalid_image_count", "Provide one image.")
+        data = image[0].file.read(UPLOAD_BYTES + 1)
+        incident, created = cases.submit(
+            db,
+            settings.attachments,
+            user,
+            key,
+            crop.strip(),
+            symptoms.strip(),
+            location.strip() or None,
+            consent,
+            data,
+        )
+    except ImageError as exc:
+        raise CaseError(exc.status, exc.code, str(exc)) from None
+    finally:
+        for entry in image:
+            entry.file.close()
+    response.status_code = 201 if created else 200
+    return summary(incident)
+
+
+@router.get("/incidents/{incident_id}")
+def incident_detail(incident_id: UUID, db: DB, current: Current):
+    user = current
+    officer = user.role == "officer"
+    incident = cases.incident_for(db, str(incident_id), user)
+    attachments = db.scalars(select(Attachment).where(Attachment.incident_id == incident.id)).all()
+    history = select(Event).where(Event.incident_id == incident.id).order_by(Event.id)
+    if not officer:
+        history = history.where(Event.kind.in_((
+            "submitted", "assigned", "review_started", "information_requested", "information_answered",
+            "resolved", "rejected", "closed", "assignment_delayed",
+        )))
+    events = db.scalars(history).all()
+    requests = db.scalars(
+        select(InformationRequest)
+        .where(
+            InformationRequest.incident_id == incident.id,
+        )
+        .order_by(InformationRequest.created_at)
+    ).all()
+    prediction = db.get(PredictionRecord, incident.id) if officer else None
+    decision = db.scalar(select(Verification).where(Verification.incident_id == incident.id))
+    return {
+        **summary(incident),
+        "symptoms": incident.symptoms,
+        "location": incident.location,
+        "attachments": [item.id for item in attachments],
+        "history": [{"kind": e.kind, "created_at": e.created_at} for e in events],
+        "requests": [
+            {"id": e.id, "question": e.question, "response": e.response, "created_at": e.created_at}
+            for e in requests
+        ],
+        "prediction_status": (prediction.status if prediction else "unavailable") if officer else None,
+        "prediction": prediction.result if prediction else None,
+        "coordination": incident.coordination if officer else None,
+        "coordination_status": incident.coordination_status if officer else None,
+        "verification": {
+            "decision": decision.decision,
+            "guidance": decision.guidance,
+            "created_at": decision.created_at,
+        }
+        if decision
+        else None,
+    }
+
+
+@router.get("/incidents/{incident_id}/attachments/{attachment_id}")
+def attachment(incident_id: UUID, attachment_id: UUID, request: Request, db: DB, current: Current):
+    incident = cases.incident_for(db, str(incident_id), current)
+    item = db.get(Attachment, str(attachment_id))
+    if not item or item.incident_id != incident.id:
+        raise CaseError(404, "attachment_not_found", "The attachment is unavailable.")
+    try:
+        image = load_rgb(request.app.state.settings.attachments / item.object_key)
+    except (ImageError, OSError):
+        raise CaseError(404, "attachment_not_found", "The attachment is unavailable.") from None
+    image.thumbnail((1600, 1600))
+    image.info.clear()
+    buffer = BytesIO()
+    image.save(buffer, format="JPEG", quality=88)
+    return Response(
+        buffer.getvalue(),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+class Action(Body):
+    version: int = Field(ge=1)
+    action: Literal["start", "request", "reply", "resolve", "close"]
+    message: str | None = Field(default=None, min_length=1, max_length=2500)
+    request_id: UUID | None = None
+    decision: Literal["verified", "rejected"] | None = None
+
+
+@router.post("/incidents/{incident_id}/actions")
+def incident_action(incident_id: UUID, data: Action, db: DB, current: Current):
+    if (
+        (data.action in {"request", "reply", "resolve"} and not data.message)
+        or (data.action == "reply" and not data.request_id)
+        or (data.action == "resolve" and not data.decision)
+    ):
+        raise CaseError(422, "invalid_action", "Complete the required fields for this action.")
+    user = current
+    incident = cases.incident_for(db, str(incident_id), user, lock=True)
+    cases.apply_action(
+        db,
+        incident,
+        user,
+        data.version,
+        data.action,
+        data.message,
+        str(data.request_id) if data.request_id else None,
+        data.decision,
+    )
+    db.commit()
+    return summary(incident)
+
+
+@router.get("/notifications")
+def notifications(db: DB, current: Current):
+    notices = db.scalars(
+        select(Notification)
+        .where(Notification.recipient_id == current.id)
+        .order_by(Notification.created_at.desc())
+        .limit(50)
+    )
+    return {
+        "items": [
+            {
+                "id": n.id,
+                "incident_id": n.incident_id,
+                "kind": n.kind,
+                "created_at": n.created_at,
+                "seen": n.seen,
+            }
+            for n in notices
+        ]
+    }
+
+
+@router.post("/notifications/{notice_id}/read", status_code=204)
+def mark_read(notice_id: UUID, db: DB, current: Current):
+    result = db.execute(
+        update(Notification)
+        .where(Notification.id == str(notice_id), Notification.recipient_id == current.id)
+        .values(seen=True)
+    )
+    if not result.rowcount:
+        raise CaseError(404, "notification_not_found", "The notification is unavailable.")
+    db.commit()
+
+
+class AssignmentResult(Body):
+    operation_id: UUID
+    incident_id: UUID
+    officer_id: UUID
+
+
+def require_choreo(request):
+    settings = request.app.state.settings
+    key = request.headers.get("authorization", "").removeprefix("Bearer ")
+    if (
+        settings.mode != "live"
+        or not settings.callback_key
+        or not hmac.compare_digest(
+            key.encode(),
+            settings.callback_key.encode(),
+        )
+    ):
+        raise CaseError(403, "integration_denied", "The integration is not authorized.")
+
+
+@router.post("/internal/workflow/assignment")
+def choreo_assignment(data: AssignmentResult, request: Request, db: DB):
+    require_choreo(request)
+    row = cases.assign(
+        db, str(data.operation_id), str(data.incident_id), str(data.officer_id),
+        single_officer_fallback=request.app.state.settings.single_officer_fallback,
+        notify_officer=True,
+    )
+    db.commit()
+    return {"assignment_id": row.id}
+
+
+class EmailAuthorization(Body):
+    operation_id: UUID
+    incident_id: UUID
+    lease_token: UUID
+
+
+@router.post("/internal/workflow/assignment-email")
+def authorize_email(data: EmailAuthorization, request: Request, db: DB):
+    require_choreo(request)
+    job = db.scalar(
+        select(Job)
+        .where(
+            Job.id == str(data.operation_id),
+            Job.incident_id == str(data.incident_id),
+            Job.kind == "assignment_email",
+            Job.status == "running",
+            Job.lease_token == str(data.lease_token),
+            Job.lease_until > now(),
+        )
+        .with_for_update()
+    )
+    if not job or job.external_started_at:
+        raise CaseError(409, "email_unavailable", "This email operation cannot be dispatched.")
+    assignment = db.scalar(cases.active_assignment(job.incident_id))
+    officer = db.get(User, assignment.officer_id) if assignment else None
+    if not officer or not officer.active or officer.role != "officer":
+        raise CaseError(422, "officer_unavailable", "The assigned officer is unavailable.")
+    if not officer.email or not officer.email_verified:
+        raise CaseError(422, "email_unverified", "The officer needs a verified primary email.")
+    job.external_started_at = now()
+    db.commit()
+    return {"recipient": officer.email, "incident_id": job.incident_id}
+
+
+@router.get("/ready")
+def ready(request: Request, db: DB):
+    try:
+        db.scalar(select(User.id).limit(1))
+    except SQLAlchemyError:
+        raise CaseError(503, "database_unavailable", "The incident store is unavailable.") from None
+    model = request.app.state.predictor
+    return {
+        "status": "ready",
+        "model": "ready" if model else "unavailable",
+        "model_version": model.metadata.model_version if model else None,
+        "fixture": model.metadata.fixture if model else None,
+        "mode": request.app.state.settings.mode,
+    }

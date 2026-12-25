@@ -3,17 +3,22 @@ import json
 
 import pytest
 import torch
-from app.inference.images import REQUEST_BYTES, UPLOAD_BYTES
-from app.inference.io import sha256
-from app.inference.models import build_model
-from app.main import create_app
 from fastapi.testclient import TestClient
 from PIL import Image
+
+from backend.app.inference.images import REQUEST_BYTES, UPLOAD_BYTES
+from backend.app.inference.io import sha256
+from backend.app.inference.models import build_model
+from backend.app.main import create_app
 
 
 @pytest.fixture(scope="module")
 def release(tmp_path_factory):
-    root = tmp_path_factory.mktemp("api-bundle")
+    return create_fixture_release(tmp_path_factory.mktemp("api-bundle"))
+
+
+def create_fixture_release(root):
+    root.mkdir(parents=True, exist_ok=True)
     metadata = {
         "schema_version": 1, "model_version": "test-fixture", "fixture": True,
         "architecture": "custom_cnn", "dataset": {}, "split_id": "test", "run_id": "test",
@@ -49,7 +54,7 @@ def photo(format="PNG", size=(48, 48)):
 
 
 def test_ready_api_and_classifier(release):
-    with TestClient(create_app(release)) as client:
+    with TestClient(create_app(release, research_api=True)) as client:
         health = client.get("/api/v1/health")
         assert health.json()["status"] == "ready"
         assert health.headers.get("x-request-id")
@@ -79,7 +84,7 @@ def test_ready_api_and_classifier(release):
     ],
 )
 def test_image_errors_are_structured(release, body, code, status):
-    with TestClient(create_app(release)) as client:
+    with TestClient(create_app(release, research_api=True)) as client:
         response = client.post("/api/v1/predict", files={"image": ("leaf.png", body(), "image/png")})
     assert response.status_code == status
     assert response.json()["code"] == code
@@ -88,7 +93,7 @@ def test_image_errors_are_structured(release, body, code, status):
 
 
 def test_predict_rejects_non_multipart_and_multiple_images(release):
-    with TestClient(create_app(release)) as client:
+    with TestClient(create_app(release, research_api=True)) as client:
         non_multipart = client.post("/api/v1/predict", json={"image": "leaf.png"})
         assert non_multipart.status_code == 415
         assert non_multipart.json()["code"] == "unsupported_request"
@@ -107,9 +112,16 @@ def test_predict_rejects_non_multipart_and_multiple_images(release):
 
 
 def test_missing_or_corrupt_bundle_reports_unavailable(tmp_path):
-    with TestClient(create_app(tmp_path)) as client:
+    with TestClient(create_app(tmp_path, research_api=True)) as client:
         assert client.get("/api/v1/health").status_code == 503
         assert client.get("/api/v1/classes").json()["code"] == "model_unavailable"
     write_json(tmp_path / "manifest.json", {"schema_version": 0})
-    with TestClient(create_app(tmp_path)) as client:
+    with TestClient(create_app(tmp_path, research_api=True)) as client:
         assert client.get("/api/v1/health").json()["status"] == "unavailable"
+
+
+def test_public_app_has_no_research_or_standalone_upload_routes(release):
+    with TestClient(create_app(release)) as client:
+        for path in ("/api/v1/model/info", "/api/v1/model/reports", "/api/v1/classes", "/docs", "/openapi.json"):
+            assert client.get(path).status_code == 404
+        assert client.post("/api/v1/predict", files={"image": ("leaf.png", photo())}).status_code == 404
