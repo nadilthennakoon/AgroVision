@@ -58,6 +58,7 @@ packages = ["backend/app"]
 
 [tool.pytest.ini_options]
 testpaths = ["backend/tests"]
+pythonpath = ["."]
 
 [tool.ruff]
 target-version = "py311"
