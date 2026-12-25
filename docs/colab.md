@@ -12,4 +12,4 @@ Open a notebook in Colab, choose **Connect to local runtime**, and paste the tok
 
 A hosted Colab kernel has its own localhost. To use one, keep a checkout of the repository in that environment and give it an MLflow tracking URI it can reach. Local runtime lets the notebook share the loopback MLflow server and release files with JupyterLab.
 
-Notebook 08 prints the release archive path. Use the [local dashboard instructions](../README.md#run-the-dashboard-locally) to activate it.
+Notebook 08 prints the release archive path. Use the [local dashboard instructions](../README.md#run-agrovision-locally) to activate it.
