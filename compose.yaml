@@ -1,0 +1,110 @@
+x-app: &app
+  image: agrovision-backend:local
+  environment: &app-env
+    AGROVISION_MODE: ${AGROVISION_MODE:-local}
+    AGROVISION_SINGLE_OFFICER_FALLBACK: ${AGROVISION_SINGLE_OFFICER_FALLBACK:-false}
+    AGROVISION_DATABASE_URL: ${AGROVISION_DATABASE_URL:-postgresql+psycopg://agrovision:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@db:5432/agrovision}
+    AGROVISION_ATTACHMENTS: /attachments
+    AGROVISION_CALLBACK_KEY: ${AGROVISION_CALLBACK_KEY:-}
+
+x-release: &release
+  type: bind
+  source: ${AGROVISION_RELEASE_PATH:-./releases/current}
+  target: /release
+  read_only: true
+  bind:
+    create_host_path: false
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: agrovision
+      POSTGRES_DB: agrovision
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agrovision -d agrovision"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  migrate:
+    <<: *app
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      AGROVISION_DATABASE_URL: ${AGROVISION_MIGRATION_DATABASE_URL:-${AGROVISION_DATABASE_URL:-postgresql+psycopg://agrovision:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@db:5432/agrovision}}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  backend:
+    <<: *app
+    environment:
+      <<: *app-env
+      CLERK_ISSUER: ${CLERK_ISSUER:-}
+      CLERK_AUTHORIZED_PARTIES: ${CLERK_AUTHORIZED_PARTIES:-}
+      CLERK_WEBHOOK_SIGNING_SECRET: ${CLERK_WEBHOOK_SIGNING_SECRET:-}
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - *release
+      - attachments:/attachments
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 4
+      start_period: 30s
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "app.operations.worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *app-env
+      AGROVISION_CHOREO_URL: ${AGROVISION_CHOREO_URL:-}
+      AGROVISION_CHOREO_KEY: ${AGROVISION_CHOREO_KEY:-}
+      AGROVISION_CHOREO_KEY_HEADER: ${AGROVISION_CHOREO_KEY_HEADER:-X-API-Key}
+      AGROVISION_AGENT_MODEL: ${AGROVISION_AGENT_MODEL:-}
+      AGROVISION_AGENT_BASE_URL: ${AGROVISION_AGENT_BASE_URL:-}
+      AGROVISION_AGENT_GATEWAY_KEY: ${AGROVISION_AGENT_GATEWAY_KEY:-}
+      AGROVISION_AGENT_GATEWAY_KEY_HEADER: ${AGROVISION_AGENT_GATEWAY_KEY_HEADER:-X-API-Key}
+      AGROVISION_AGENT_TIMEOUT_SECONDS: ${AGROVISION_AGENT_TIMEOUT_SECONDS:-12}
+      AGROVISION_AGENT_RETRIES: ${AGROVISION_AGENT_RETRIES:-1}
+      AGROVISION_JUDGE_MODEL: ${AGROVISION_JUDGE_MODEL:-}
+      AGROVISION_JUDGE_BASE_URL: ${AGROVISION_JUDGE_BASE_URL:-}
+      AGROVISION_JUDGE_GATEWAY_KEY: ${AGROVISION_JUDGE_GATEWAY_KEY:-}
+      AGROVISION_JUDGE_GATEWAY_KEY_HEADER: ${AGROVISION_JUDGE_GATEWAY_KEY_HEADER:-X-API-Key}
+      AGROVISION_JUDGE_TIMEOUT_SECONDS: ${AGROVISION_JUDGE_TIMEOUT_SECONDS:-12}
+      AGROVISION_JUDGE_RETRIES: ${AGROVISION_JUDGE_RETRIES:-1}
+      AGROVISION_LANGFUSE_URL: ${AGROVISION_LANGFUSE_URL:-}
+      AGROVISION_LANGFUSE_PUBLIC_KEY: ${AGROVISION_LANGFUSE_PUBLIC_KEY:-}
+      AGROVISION_LANGFUSE_SECRET_KEY: ${AGROVISION_LANGFUSE_SECRET_KEY:-}
+    volumes:
+      - *release
+      - attachments:/attachments
+    restart: on-failure
+
+  web:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        VITE_CLERK_PUBLISHABLE_KEY: ${VITE_CLERK_PUBLISHABLE_KEY:-}
+    depends_on:
+      backend:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${AGROVISION_PORT:-8080}:80"
+
+volumes:
+  db_data:
+  attachments:
